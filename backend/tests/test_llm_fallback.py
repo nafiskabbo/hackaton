@@ -686,7 +686,7 @@ def test_google_rate_limit_falls_back_to_openrouter_models(monkeypatch: Any) -> 
             return httpx2.Response(429, json={"error": {"message": "google quota"}})
         if model == "meta/muse-ember-1.1:free":
             return httpx2.Response(429, json={"error": {"message": "or rate limit"}})
-        if model == "google/gemma-4-31b-it:free" and has_rf:
+        if model == "nvidia/nemotron-3.5-super-vl:free" and has_rf:
             return httpx2.Response(400, json={"error": {"message": "response_format unsupported"}})
 
         content = (
@@ -717,15 +717,17 @@ def test_google_rate_limit_falls_back_to_openrouter_models(monkeypatch: Any) -> 
     monkeypatch.setenv("NIGHTWATCH_OPENROUTER_API_KEY", "or-key-1")
     monkeypatch.setenv(
         "NIGHTWATCH_OPENROUTER_MODELS",
-        "meta/muse-ember-1.1:free,google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free",
+        "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free,"
+        "nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free",
     )
     settings = Settings.from_env()
     assert settings.openrouter_base_url == "https://openrouter.ai/api/v1"
     assert settings.openrouter_api_keys == ("or-key-1",)
     assert settings.openrouter_models == (
         "meta/muse-ember-1.1:free",
-        "google/gemma-4-31b-it:free",
-        "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning:free",
     )
 
     app = create_app(settings)
@@ -768,13 +770,13 @@ def test_google_rate_limit_falls_back_to_openrouter_models(monkeypatch: Any) -> 
         ),
         (
             "https://openrouter.ai/api/v1/chat/completions",
-            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free",
             "Bearer or-key-1",
             True,
         ),
         (
             "https://openrouter.ai/api/v1/chat/completions",
-            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free",
             "Bearer or-key-1",
             False,
         ),

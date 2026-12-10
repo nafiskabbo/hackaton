@@ -318,8 +318,9 @@ async def compile_ruleset_with_fallback(
                 if remaining <= 0.05:
                     saw_transient_failure = True
                     break
-                # Reserve part of the budget if another fallback target remains after this one.
-                if idx < total_targets - 1:
+                # Cap primary Google attempts when fallback targets remain so OpenRouter
+                # keeps enough budget; give OpenRouter targets the full remaining window.
+                if provider == "google" and idx < total_targets - 1:
                     attempt_timeout = min(
                         remaining, max(0.5, settings.llm_timeout_seconds * 0.5)
                     )

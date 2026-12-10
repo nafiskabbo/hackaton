@@ -23,7 +23,7 @@ services:
       NIGHTWATCH_OPENROUTER_BASE_URL: ${NIGHTWATCH_OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
       NIGHTWATCH_OPENROUTER_API_KEY: ${NIGHTWATCH_OPENROUTER_API_KEY:-}
       NIGHTWATCH_OPENROUTER_API_KEYS: ${NIGHTWATCH_OPENROUTER_API_KEYS:-}
-      NIGHTWATCH_OPENROUTER_MODELS: ${NIGHTWATCH_OPENROUTER_MODELS:-meta/muse-ember-1.1:free,google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free}
+      NIGHTWATCH_OPENROUTER_MODELS: ${NIGHTWATCH_OPENROUTER_MODELS:-meta/muse-ember-1.1:free,nvidia/nemotron-3.5-super-vl:free,nvidia/nemotron-3-ultra-550b-a55b:free,nvidia/nemotron-3.5-lightning:free}
     read_only: true
     tmpfs:
       - /tmp

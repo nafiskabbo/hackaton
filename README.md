@@ -13,12 +13,18 @@ Night Watch is a complete real-time fraud rule engine for the Byte City hackatho
 
 The service runs as one Python 3.12 FastAPI process on Uvicorn with a single worker so session state stays consistent in memory. Each session owns an `asyncio.Lock` and a gap wait buffer bounded by `gap_timeout_ms` (1500 ms).
 
-Rule compilation runs the deterministic English parser first and caches compiled rulesets by SHA-256 hash. If any rule text fails deterministic parsing, the compiler falls back to the Gemini OpenAI-compatible API with temperature 0, strict JSON validation, and a shared 3-second budget across two free-tier models in order:
+Rule compilation runs the deterministic English parser first and caches compiled rulesets by SHA-256 hash. If any rule text fails deterministic parsing, the compiler falls back across a shared 5.0-second deadline with temperature 0 and strict AST/keyword validation:
 
-1. `gemini-4-hydrogen`
-2. `gemini-3.5-flash-lite`
+1. Google Gemini OpenAI-compatible API (across configured API keys in order):
+   1. `gemini-3.5-flash-lite`
+   2. `gemini-4-hydrogen`
+2. OpenRouter API (immediate fallback if Google fails or rate-limits, ordered fastest-first):
+   1. `meta/muse-ember-1.1:free`
+   2. `nvidia/nemotron-3.5-super-vl:free`
+   3. `nvidia/nemotron-3-ultra-550b-a55b:free`
+   4. `nvidia/nemotron-3.5-lightning:free`
 
-The API key and base URL live in environment variables (`NIGHTWATCH_LLM_API_KEY`, `NIGHTWATCH_LLM_BASE_URL`, `NIGHTWATCH_LLM_MODELS`) on the host and in `.local-secrets/`, never in git.
+All API keys, base URLs, and model lists live in environment variables (`NIGHTWATCH_LLM_*` and `NIGHTWATCH_OPENROUTER_*`) on the host and in `.local-secrets/`, never in git.
 
 ## Run locally
 
