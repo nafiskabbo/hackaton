@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from app.engine.rules import (
+    compile_rule_deterministic,
+    compile_ruleset_deterministic,
+    evaluate_condition,
+)
+
+
+def make_rule(
+    text: str, rid: str = "R-1", priority: int = 10, enabled: bool = True
+) -> dict[str, Any]:
+    return {"id": rid, "priority": priority, "enabled": enabled, "text": text}
+
+
+def test_operators_and_missing_type_strictness() -> None:
+    ev = {
+        "type": "TRANSFER",
+        "amount": 5000,
+        "rail": "NPSB",
+        "memo": "Cash Bonus Bangla ক্যাশ",
+        "counterparty": {"first_seen": None},
+    }
+    facts = {"counterparty.is_new": True, "f.last_memo": None}
+
+    # Strict bool != int
+    assert (
+        evaluate_condition({"fact": "counterparty.is_new", "op": "eq", "value": 1}, ev, facts)
+        is False
+    )
+    assert (
+        evaluate_condition({"fact": "counterparty.is_new", "op": "neq", "value": 1}, ev, facts)
+        is False
+    )
+    assert (
+        evaluate_condition({"fact": "counterparty.is_new", "op": "eq", "value": True}, ev, facts)
+        is True
+    )
+
+    # Missing fact: false for all ops except is_missing, and not flips it to true
+    assert (
+        evaluate_condition({"fact": "f.last_memo", "op": "is_missing", "value": None}, ev, facts)
+        is True
+    )
+    assert (
+        evaluate_condition({"fact": "f.last_memo", "op": "neq", "value": "abc"}, ev, facts)
+        is False
+    )
+    assert (
+        evaluate_condition({"fact": "f.last_memo", "op": "not_in", "value": ["abc"]}, ev, facts)
+        is False
+    )
+    assert (
+        evaluate_condition(
+            {"not": {"fact": "f.last_memo", "op": "not_in", "value": ["abc"]}}, ev, facts
+        )
+        is True
+    )
+
+    # Empty all / empty any / empty in / empty not_in / empty contains_any
+    assert evaluate_condition({"all": []}, ev, facts) is True
+    assert evaluate_condition({"any": []}, ev, facts) is False
+    assert evaluate_condition({"fact": "event.rail", "op": "in", "value": []}, ev, facts) is False
+    assert (
+        evaluate_condition({"fact": "event.rail", "op": "not_in", "value": []}, ev, facts) is True
+    )
+    assert (
+        evaluate_condition({"fact": "event.memo", "op": "contains_any", "value": []}, ev, facts)
+        is False
+    )
+
+    # contains_any NFC + lowercase + empty string
+    assert (
+        evaluate_condition(
+            {"fact": "event.memo", "op": "contains_any", "value": ["bonus", "prize"]}, ev, facts
+        )
+        is True
+    )
+    assert (
+        evaluate_condition(
+            {"fact": "event.memo", "op": "contains_any", "value": [""]}, ev, facts
+        )
+        is True
+    )
+    assert (
+        evaluate_condition(
+            {"fact": "event.amount", "op": "contains_any", "value": ["5000"]}, ev, facts
+        )
+        is False
+    )
+
+    # Large >32-bit integers
+    big_ev = {"type": "TRANSFER", "amount": 5_000_000_000_000}
+    assert (
+        evaluate_condition(
+            {"fact": "event.amount", "op": "gt", "value": 4_999_999_999_999}, big_ev, {}
+        )
+        is True
+    )
+
+
+def test_compile_night_0_rulesets_exact() -> None:
+    n0_path = Path(__file__).resolve().parents[2] / "problem_set" / "Night_Watch_Night_0.json"
+    with n0_path.open() as f:
+        n0 = json.load(f)
+
+    rs1 = n0["deliveries"][0]["event"]["config"]["rules"]
+    c1 = compile_ruleset_deterministic(rs1)
+    assert c1 is not None and len(c1) == 1
+    assert c1[0].when == {
+        "all": [
+            {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+            {"fact": "counterparty.is_new", "op": "eq", "value": True},
+            {
+                "any": [
+                    {"fact": "event.amount", "op": "gte", "value": 50000},
+                    {"fact": "f.out_count_10m", "op": "gte", "value": 1},
+                ]
+            },
+        ]
+    }
+    assert c1[0].then_decision == "DECLINE"
+    assert c1[0].then_reason == "ACCOUNT_TAKEOVER"
+    assert c1[0].then_freeze is True
+    assert c1[0].stop is True
+
+    rs2 = n0["deliveries"][4]["event"]["rules"]
+    c2 = compile_ruleset_deterministic(rs2)
+    assert c2 is not None and len(c2) == 2
+    assert c2[1].when == {
+        "all": [
+            {"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
+            {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+        ]
+    }
+    assert c2[1].then_decision == "HOLD"
+    assert c2[1].then_freeze is False
+    assert c2[1].stop is False
+
+
+def test_compile_all_rule_language_conventions() -> None:
+    # Outcome first, lists, contains_any with quotes & Bangla, not, empty lists, unknown fact
+    r_list = compile_rule_deterministic(
+        make_rule(
+            'Hold it for the analysts as social engineering scam when all of these: '
+            'the customer is aged 60 or more, the memo contains any of these, ignoring case: '
+            '"Cash", "ক্যাশ", and the merchant\'s country is none of these: "BD". '
+            'Keep checking the rest.'
+        )
+    )
+    assert r_list.then_decision == "HOLD"
+    assert r_list.then_reason == "SOCIAL_ENGINEERING_SCAM"
+    assert r_list.stop is False
+    assert r_list.when == {
+        "all": [
+            {"fact": "event.customer.age_band", "op": "eq", "value": "60+"},
+            {"fact": "event.memo", "op": "contains_any", "value": ["Cash", "ক্যাশ"]},
+            {"fact": "event.merchant.country", "op": "not_in", "value": ["BD"]},
+        ]
+    }
+
+    # Negation + is_missing + type mismatch explicit typing ("the number 1")
+    r_not = compile_rule_deterministic(
+        make_rule(
+            "If it is not the case that both the memo is missing or null and "
+            "whether the payee is new equals the number 1, then approve it with no fraud reason, "
+            "and don't check any further rules."
+        )
+    )
+    assert r_not.then_decision == "APPROVE"
+    assert r_not.then_reason == "NONE"
+    assert r_not.stop is True
+    assert r_not.when == {
+        "not": {
+            "all": [
+                {"fact": "event.memo", "op": "is_missing", "value": None},
+                {"fact": "counterparty.is_new", "op": "eq", "value": 1},
+            ]
+        }
+    }
+
+    # Empty lists & unknown out-of-table window compiles cleanly without 422
+    r_empty = compile_rule_deterministic(
+        make_rule(
+            "If all of an empty list of conditions are met, which is always true, "
+            "and the number of outgoing payments (transfers, MFS cash-outs, card payments or "
+            "bill payments) from the same account in the 7 minutes before this one is 2 or more, "
+            "then decline it as mule activity, and don't check any further rules."
+        )
+    )
+    assert r_empty.when["all"][0] == {"all": []}
+    assert r_empty.when["all"][1]["fact"].startswith("unknown.")
+    assert r_empty.matches({"type": "TRANSFER"}, {}) is False
+
+    # Unknown risk score compiles to missing fact
+    r_unknown = compile_rule_deterministic(
+        make_rule(
+            "If the risk score is more than 80, then decline it as card testing, "
+            "and keep checking the rest."
+        )
+    )
+    assert r_unknown.when["fact"].startswith("unknown.")
+    assert r_unknown.matches({"type": "CARD_TXN"}, {}) is False
+
+    # Unparseable rule fails deterministic compilation
+    res = compile_ruleset_deterministic(
+        {
+            "version": "R-BAD",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [make_rule("Blah blah nonsense without outcome")],
+        }
+    )
+    assert res is None

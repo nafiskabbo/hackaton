@@ -419,61 +419,61 @@ Deployment inputs live in the local secrets store or environment variables, neve
 
 ### M1. Request validation and session skeleton
 
-- [ ] Add `POST /decide` routing.
-- [ ] Implement every 400 and 409 error exactly.
-- [ ] Add SESSION_START initialisation and SESSION_END.
-- [ ] Store canonical payloads for duplicate detection.
-- [ ] Unit test the full validation matrix.
+- [x] Add `POST /decide` routing.
+- [x] Implement every 400 and 409 error exactly.
+- [x] Add SESSION_START initialisation and SESSION_END.
+- [x] Store canonical payloads for duplicate detection.
+- [x] Unit test the full validation matrix.
 
 ### M2. Ledger and decision pipeline
 
-- [ ] Implement balances, holds, freezes and hold capacity.
-- [ ] Implement the seven pipeline steps.
-- [ ] Implement analyst verdicts and confirmed fraud payees.
-- [ ] Return `balance_after` and `explanation` on money events.
-- [ ] Unit test every ledger transition.
+- [x] Implement balances, holds, freezes and hold capacity.
+- [x] Implement the seven pipeline steps.
+- [x] Implement analyst verdicts and confirmed fraud payees.
+- [x] Return `balance_after` and `explanation` on money events.
+- [x] Unit test every ledger transition.
 
 ### M3. Ordering and idempotency
 
-- [ ] Implement the per session sequencer with gap timeout.
-- [ ] Resolve waiters, stale seqs and payload mismatches.
-- [ ] Add a concurrency test for one account and many requests.
-- [ ] Replay the Night 0 out of order wave.
+- [x] Implement the per session sequencer with gap timeout.
+- [x] Resolve waiters, stale seqs and payload mismatches.
+- [x] Add a concurrency test for one account and many requests.
+- [x] Replay the Night 0 out of order wave.
 
 ### M4. Deterministic rule compiler
 
-- [ ] Parse outcomes, operators, grouping and values.
-- [ ] Map every keyword table phrase, including windows.
-- [ ] Compile unknown facts to missing.
-- [ ] Cache compiled rulesets.
-- [ ] Test each rule language convention from section 1.7.
+- [x] Parse outcomes, operators, grouping and values.
+- [x] Map every keyword table phrase, including windows.
+- [x] Compile unknown facts to missing.
+- [x] Cache compiled rulesets.
+- [x] Test each rule language convention from section 1.7.
 
 ### M5. Facts and features
 
-- [ ] Implement every built-in fact.
-- [ ] Implement every feature in the keyword table.
-- [ ] Collect facts read by enabled rules and return nulls.
-- [ ] Test window boundaries, missing keys and type strictness.
+- [x] Implement every built-in fact.
+- [x] Implement every feature in the keyword table.
+- [x] Collect facts read by enabled rules and return nulls.
+- [x] Test window boundaries, missing keys and type strictness.
 
 ### M6. LLM fallback
 
-- [ ] Add an OpenAI compatible client behind an env configured base URL, key and model.
-- [ ] Add prompt, strict schema and output validation.
-- [ ] Add latency limit, cache and metrics.
-- [ ] Keep deterministic compilation as the default path.
-- [ ] Test with a mocked model server.
+- [x] Add an OpenAI compatible client behind an env configured base URL, key and model.
+- [x] Add prompt, strict schema and output validation.
+- [x] Add latency limit, cache and metrics.
+- [x] Keep deterministic compilation as the default path.
+- [x] Test with a mocked model server.
 
 ### M7. Verification
 
-- [ ] Pass a full Night 0 replay with zero mismatches.
-- [ ] Pass synthetic nights for every fraud family.
-- [ ] Pass validation and concurrency suites.
-- [ ] Run a burst load test and confirm the 8 second limit with margin.
+- [x] Pass a full Night 0 replay with zero mismatches.
+- [x] Pass synthetic nights for every fraud family.
+- [x] Pass validation and concurrency suites.
+- [x] Run a burst load test and confirm the 8 second limit with margin.
 
 ### M8. Production hardening
 
-- [ ] Add structured logs without secrets or full payloads.
-- [ ] Add basic request metrics.
+- [x] Add structured logs without secrets or full payloads.
+- [x] Add basic request metrics.
 - [ ] Add a long running health check from outside the VPS.
-- [ ] Confirm restart recovery and document that state is in memory.
+- [x] Confirm restart recovery and document that state is in memory.
 - [ ] Freeze the deployment before submissions lock.
