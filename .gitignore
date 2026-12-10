@@ -1,3 +1,12 @@
 /.DS_Store
 /.github
 /problem_set
+.agents/skills/vps-komodo
+.local-secrets/
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+backend/.env

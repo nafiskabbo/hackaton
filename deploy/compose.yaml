@@ -1,0 +1,41 @@
+name: nightwatch-backend
+
+services:
+  api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    image: nightwatch-backend:local
+    container_name: nightwatch-backend-api
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:8020:8000"
+    environment:
+      NIGHTWATCH_ENVIRONMENT: production
+      NIGHTWATCH_LOG_LEVEL: info
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    cpus: 1.0
+    stop_grace_period: 10s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
