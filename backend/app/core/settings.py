@@ -14,6 +14,15 @@ def _parse_models(models_raw: str, single_raw: str) -> tuple[str, ...]:
     return (single,) if single else ()
 
 
+def _parse_api_keys(keys_raw: str, single_raw: str) -> tuple[str, ...]:
+    if keys_raw.strip():
+        items = tuple(k.strip() for k in keys_raw.split(",") if k.strip())
+        if items:
+            return items
+    single = single_raw.strip()
+    return (single,) if single else ()
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Runtime settings read once from the environment."""
@@ -26,22 +35,33 @@ class Settings:
     llm_api_key: str
     llm_models: tuple[str, ...]
     llm_timeout_seconds: float
+    llm_api_keys: tuple[str, ...] = ()
 
     @property
     def llm_model(self) -> str:
         return self.llm_models[0] if self.llm_models else ""
 
+    @property
+    def resolved_llm_api_keys(self) -> tuple[str, ...]:
+        if self.llm_api_keys:
+            return self.llm_api_keys
+        return (self.llm_api_key,) if self.llm_api_key else ()
+
     @classmethod
     def from_env(cls) -> Settings:
-        raw_timeout = os.getenv("NIGHTWATCH_LLM_TIMEOUT_SECONDS", "3.0")
+        raw_timeout = os.getenv("NIGHTWATCH_LLM_TIMEOUT_SECONDS", "5.0")
         try:
             timeout_s = max(0.1, min(6.0, float(raw_timeout)))
         except ValueError:
-            timeout_s = 3.0
+            timeout_s = 5.0
 
         models = _parse_models(
             os.getenv("NIGHTWATCH_LLM_MODELS", ""),
             os.getenv("NIGHTWATCH_LLM_MODEL", ""),
+        )
+        api_keys = _parse_api_keys(
+            os.getenv("NIGHTWATCH_LLM_API_KEYS", ""),
+            os.getenv("NIGHTWATCH_LLM_API_KEY", ""),
         )
 
         return cls(
@@ -50,9 +70,10 @@ class Settings:
             environment=os.getenv("NIGHTWATCH_ENVIRONMENT", "development"),
             log_level=os.getenv("NIGHTWATCH_LOG_LEVEL", "INFO"),
             llm_base_url=os.getenv("NIGHTWATCH_LLM_BASE_URL", "").rstrip("/"),
-            llm_api_key=os.getenv("NIGHTWATCH_LLM_API_KEY", ""),
+            llm_api_key=api_keys[0] if api_keys else "",
             llm_models=models,
             llm_timeout_seconds=timeout_s,
+            llm_api_keys=api_keys,
         )
 
 

@@ -24,6 +24,28 @@ from app.validation import (
 logger = logging.getLogger("nightwatch.api")
 router = APIRouter(tags=["decide"])
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+# The contract caps a /decide call at 8 s. Keep a little headroom for transport.
+_REQUEST_BUDGET_SECONDS = 7.5
+
+
+async def _read_bounded_body(request: Request) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_len = int(content_length)
+        except ValueError as exc:
+            raise ApiError(400, "MALFORMED_JSON") from exc
+        if declared_len < 0 or declared_len > _MAX_BODY_BYTES:
+            raise ApiError(400, "MALFORMED_JSON")
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _MAX_BODY_BYTES:
+            raise ApiError(400, "MALFORMED_JSON")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/decide", include_in_schema=False)
@@ -37,9 +59,7 @@ async def decide(request: Request) -> JSONResponse:
     event_type = "-"
 
     try:
-        raw_body = await request.body()
-        if len(raw_body) > _MAX_BODY_BYTES:
-            raise ApiError(400, "MALFORMED_JSON")
+        raw_body = await _read_bounded_body(request)
         payload = parse_json_object(raw_body)
         validate_envelope(payload)
 
@@ -62,6 +82,7 @@ async def decide(request: Request) -> JSONResponse:
                     request.app.state.settings,
                     cache=request.app.state.ruleset_cache,
                     transport=request.app.state.llm_transport,
+                    rate_limit_state=request.app.state.llm_rate_limits,
                 )
         else:
             validate_event_fields(payload)
@@ -70,12 +91,17 @@ async def decide(request: Request) -> JSONResponse:
                 request.app.state.settings,
                 cache=request.app.state.ruleset_cache,
                 transport=request.app.state.llm_transport,
+                rate_limit_state=request.app.state.llm_rate_limits,
             )
             session = registry.get_or_create_for_start(session_id, payload["config"])
 
         canonical = canonical_payload(payload)
         outcome = await process_sequenced_event(
-            session, payload, canonical, compiled_rules=compiled_rules
+            session,
+            payload,
+            canonical,
+            compiled_rules=compiled_rules,
+            request_deadline=t0 + _REQUEST_BUDGET_SECONDS,
         )
         latency_ms = round((time.monotonic() - t0) * 1000, 2)
         if outcome.status_code == 200:
@@ -115,3 +141,14 @@ async def decide(request: Request) -> JSONResponse:
             latency_ms,
         )
         return err.to_response()
+    except Exception:
+        latency_ms = round((time.monotonic() - t0) * 1000, 2)
+        metrics.record_error("INTERNAL_ERROR")
+        logger.exception(
+            "decide status=500 session=%s seq=%s type=%s error=INTERNAL_ERROR latency_ms=%.2f",
+            session_id,
+            seq,
+            event_type,
+            latency_ms,
+        )
+        return JSONResponse(status_code=500, content={"error": "INTERNAL_ERROR"})

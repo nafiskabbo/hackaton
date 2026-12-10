@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from app.engine.rules import (
     compile_rule_deterministic,
     compile_ruleset_deterministic,
@@ -105,6 +107,8 @@ def test_operators_and_missing_type_strictness() -> None:
 
 def test_compile_night_0_rulesets_exact() -> None:
     n0_path = Path(__file__).resolve().parents[2] / "problem_set" / "Night_Watch_Night_0.json"
+    if not n0_path.exists():
+        pytest.skip("problem_set/ is not part of the repository; Night 0 replay needs it")
     with n0_path.open() as f:
         n0 = json.load(f)
 
@@ -215,3 +219,98 @@ def test_compile_all_rule_language_conventions() -> None:
         }
     )
     assert res is None
+
+
+def test_compile_entry_mode_and_source_shorthands() -> None:
+    # Rule Language calls event.entry_mode "How the card was used". All three
+    # desk phrasings must compile, not fall through to the model.
+    for text in (
+        "If the card was used with entry mode POS, then decline it as card testing, "
+        "and keep checking the rest.",
+        "If how the card was used is POS, then decline it as card testing, "
+        "and keep checking the rest.",
+        "If the entry mode is POS, then decline it as card testing, "
+        "and keep checking the rest.",
+    ):
+        rule = compile_rule_deterministic(make_rule(text))
+        assert rule.when == {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
+
+    online = compile_rule_deterministic(
+        make_rule(
+            "If the card was used with entry mode ONLINE, then decline it as card "
+            "testing, and keep checking the rest."
+        )
+    )
+    assert online.when == {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
+
+    # event.source_country and event.source, phrased the way the keyword table describes them.
+    source_country = compile_rule_deterministic(
+        make_rule(
+            'If the remittance came from "AE", then hold it for the analysts as mule '
+            "activity, and keep checking the rest."
+        )
+    )
+    assert source_country.when == {
+        "fact": "event.source_country",
+        "op": "eq",
+        "value": "AE",
+    }
+
+    salary_source = compile_rule_deterministic(
+        make_rule(
+            'If the salary was paid by "ACME Ltd", then approve it with no fraud reason, '
+            "and keep checking the rest."
+        )
+    )
+    assert salary_source.when == {"fact": "event.source", "op": "eq", "value": "ACME Ltd"}
+
+
+def test_undefined_facts_never_bind_to_real_fields() -> None:
+    # Rule Language 1.1: a rule may mention something the keyword table does not
+    # define. 1.6 says that reads a missing fact, so the rule never matches. It
+    # must not silently bind the text to a real field and change a decision.
+    cases = {
+        'the merchant\'s reputation is "BAD"': "unknown.",
+        "the merchant's country risk score is 2 or more": "unknown.",
+        "the number of transfers from this account to the merchant in the 10 minutes "
+        "before this one is 3 or more": "unknown.",
+        'the payee\'s country is "AE"': "unknown.",
+        'the payee\'s city is "Dhaka"': "unknown.",
+        'the agent\'s city is "Dhaka"': "unknown.",
+        "the number of transfers to this payee in the 10 minutes before this one is 3 or "
+        "more": "unknown.",
+        "the transaction amount in USD is 500 or more": "unknown.",
+        "the device age is less than 30 days": "unknown.",
+        "the device age is missing or null": "unknown.",
+        "the device age is one of: 1, 2": "unknown.",
+        "the number of incoming remittances in the 30 minutes before this one is 2 or "
+        "more": "unknown.",
+        "the risk score is more than 80": "unknown.",
+    }
+    for clause, prefix in cases.items():
+        rule = compile_rule_deterministic(
+            make_rule(
+                f"If {clause}, then decline it as card testing, and keep checking the rest."
+            )
+        )
+        assert rule.when["fact"].startswith(prefix), (clause, rule.when)
+
+    payee_acc = compile_rule_deterministic(
+        make_rule(
+            'If the payee\'s account is "A-2", then hold it for the analysts as mule '
+            "activity, and keep checking the rest."
+        )
+    )
+    assert payee_acc.when == {
+        "fact": "event.counterparty.account_id",
+        "op": "eq",
+        "value": "A-2",
+    }
+
+    ref_seq_rule = compile_rule_deterministic(
+        make_rule(
+            "If the seq of the earlier event the verdict is about is 2, then approve it "
+            "with no fraud reason, and keep checking the rest."
+        )
+    )
+    assert ref_seq_rule.when == {"fact": "event.ref_seq", "op": "eq", "value": 2}

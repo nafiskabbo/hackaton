@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -36,7 +37,7 @@ class PendingEvent:
     seq: int
     payload: dict[str, Any]
     canonical: str
-    future: asyncio.Future[StoredOutcome]
+    future: asyncio.Future[Any]
     arrival: float
     compiled_rules: Any = None
 
@@ -75,21 +76,30 @@ class SessionRegistry:
     """In-memory per-session state registry for one Uvicorn worker."""
 
     def __init__(
-        self, max_sessions_before_evict: int = 500, ended_ttl_seconds: float = 300.0
+        self,
+        max_sessions: int = 2000,
+        max_sessions_before_evict: int = 500,
+        ended_ttl_seconds: float = 3600.0,
+        idle_ttl_seconds: float = 3600.0,
     ) -> None:
-        self._sessions: dict[str, Session] = {}
+        self._sessions: OrderedDict[str, Session] = OrderedDict()
+        self._max_sessions = max(1, max_sessions)
         self._max_sessions_before_evict = max_sessions_before_evict
         self._ended_ttl_seconds = ended_ttl_seconds
+        self._idle_ttl_seconds = idle_ttl_seconds
 
     def get(self, session_id: str) -> Session | None:
         sess = self._sessions.get(session_id)
         if sess is not None:
             sess.last_activity_at = time.monotonic()
+            self._sessions.move_to_end(session_id)
         return sess
 
     def get_or_create_for_start(self, session_id: str, config: dict[str, Any]) -> Session:
         existing = self._sessions.get(session_id)
         if existing is not None:
+            existing.last_activity_at = time.monotonic()
+            self._sessions.move_to_end(session_id)
             return existing
 
         self._maybe_evict()
@@ -119,17 +129,30 @@ class SessionRegistry:
         return session
 
     def _maybe_evict(self) -> None:
-        if len(self._sessions) < self._max_sessions_before_evict:
+        if (
+            len(self._sessions) < self._max_sessions_before_evict
+            and len(self._sessions) < self._max_sessions
+        ):
             return
         now = time.monotonic()
         expired = [
             sid
             for sid, sess in self._sessions.items()
             if (sess.ended_at is not None and (now - sess.ended_at) >= self._ended_ttl_seconds)
-            or (now - sess.last_activity_at) >= 3600.0
+            or (now - sess.last_activity_at) >= self._idle_ttl_seconds
         ]
         for sid in expired:
             del self._sessions[sid]
+
+        while len(self._sessions) >= self._max_sessions and self._sessions:
+            ended_lru = next(
+                (sid for sid, sess in self._sessions.items() if sess.ended_at is not None),
+                None,
+            )
+            if ended_lru is not None:
+                del self._sessions[ended_lru]
+            else:
+                self._sessions.popitem(last=False)
 
     def __len__(self) -> int:
         return len(self._sessions)

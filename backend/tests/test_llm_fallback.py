@@ -13,6 +13,7 @@ from app.main import create_app
 def _settings_with_llm(
     timeout: float = 2.5,
     models: tuple[str, ...] = ("gemini-4-hydrogen", "gemini-3.5-flash-lite"),
+    api_keys: tuple[str, ...] = (),
 ) -> Settings:
     return Settings(
         service_name="night-watch",
@@ -20,7 +21,8 @@ def _settings_with_llm(
         environment="test",
         log_level="INFO",
         llm_base_url="https://llm.example.test/v1",
-        llm_api_key="secret-test-key",
+        llm_api_key=api_keys[0] if api_keys else "secret-test-key",
+        llm_api_keys=api_keys,
         llm_models=models,
         llm_timeout_seconds=timeout,
     )
@@ -401,10 +403,217 @@ def test_ordered_gemini_model_fallback_tries_secondary_on_503() -> None:
         ),
     )
     assert r1.status_code == 200
-    assert tried_models == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+    assert tried_models == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
 
     r2 = client.post("/decide", json=_make_transfer(seq=2, amount=3500))
     assert r2.status_code == 200
     assert r2.json()["decision"] == "DECLINE"
     assert r2.json()["reason_codes"] == ["CARD_TESTING"]
     assert r2.json()["matched_rules"] == ["R-FALLBACK"]
+
+
+def test_llm_retries_once_on_5xx_and_does_not_poison_cache_on_transient_error() -> None:
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        # First two calls fail with 503 (exhausting retries for single model), third succeeds.
+        if calls in (1, 3):
+            return httpx2.Response(503, json={"error": {"message": "temporary"}})
+        if calls == 2:
+            return httpx2.Response(503, json={"error": {"message": "still down"}})
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "rules": [
+                                        {
+                                            "id": "R-RETRY",
+                                            "when": {
+                                                "fact": "event.amount",
+                                                "op": "gte",
+                                                "value": 2000,
+                                            },
+                                            "then": {
+                                                "decision": "HOLD",
+                                                "reason": "MULE_ACTIVITY",
+                                                "freeze": False,
+                                            },
+                                            "stop": True,
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    app = create_app(_settings_with_llm(timeout=6.0, models=("gemini-3.5-flash-lite",)))
+    app.state.llm_transport = httpx2.MockTransport(handler)
+    client = TestClient(app)
+
+    exotic = [
+        {
+            "id": "R-RETRY",
+            "priority": 10,
+            "enabled": True,
+            "text": "Unparseable wording testing retry recovery at 2000.",
+        }
+    ]
+    # Session 1 fails transiently (two 503s), must not cache None.
+    r_fail = client.post("/decide", json=_make_start(exotic, session_id="S-RETRY-1"))
+    assert r_fail.status_code == 422
+    assert calls == 2
+
+    # Session 2 with identical ruleset retries: call 3 is 503, call 4 (retry) is 200.
+    r_ok = client.post("/decide", json=_make_start(exotic, session_id="S-RETRY-2"))
+    assert r_ok.status_code == 200
+    assert calls == 4
+
+
+def test_llm_falls_back_across_api_keys_on_rate_limit_without_retrying() -> None:
+    attempts: list[tuple[str, str]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode())
+        model = body["model"]
+        auth = request.headers.get("authorization", "")
+        attempts.append((model, auth))
+        if auth == "Bearer key-1":
+            return httpx2.Response(
+                429,
+                headers={"Retry-After": "60"},
+                json={"error": {"message": "rate limited"}},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "rules": [
+                                        {
+                                            "id": "R-RL",
+                                            "when": {
+                                                "fact": "event.amount",
+                                                "op": "gte",
+                                                "value": 1500,
+                                            },
+                                            "then": {
+                                                "decision": "HOLD",
+                                                "reason": "MULE_ACTIVITY",
+                                                "freeze": False,
+                                            },
+                                            "stop": True,
+                                        }
+                                    ]
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    app = create_app(
+        _settings_with_llm(
+            timeout=5.0,
+            models=("gemini-3.5-flash-lite", "gemini-4-hydrogen"),
+            api_keys=("key-1", "key-2"),
+        )
+    )
+    app.state.llm_transport = httpx2.MockTransport(handler)
+    client = TestClient(app)
+
+    r1 = client.post(
+        "/decide",
+        json=_make_start(
+            [
+                {
+                    "id": "R-RL",
+                    "priority": 10,
+                    "enabled": True,
+                    "text": "Unparseable wording first rate-limit test at 1500.",
+                }
+            ],
+            session_id="S-RL-1",
+        ),
+    )
+    assert r1.status_code == 200
+    # key-1 got 429 once -> no retry on key-1, immediately fell back to key-2 on same model.
+    assert attempts == [
+        ("gemini-3.5-flash-lite", "Bearer key-1"),
+        ("gemini-3.5-flash-lite", "Bearer key-2"),
+    ]
+
+    # A second ruleset while key-1 is in cooldown skips key-1 directly and uses key-2.
+    r2 = client.post(
+        "/decide",
+        json=_make_start(
+            [
+                {
+                    "id": "R-RL",
+                    "priority": 10,
+                    "enabled": True,
+                    "text": "Unparseable wording second rate-limit test at 1500.",
+                }
+            ],
+            session_id="S-RL-2",
+        ),
+    )
+    assert r2.status_code == 200
+    assert attempts == [
+        ("gemini-3.5-flash-lite", "Bearer key-1"),
+        ("gemini-3.5-flash-lite", "Bearer key-2"),
+        ("gemini-3.5-flash-lite", "Bearer key-2"),
+    ]
+
+
+def test_llm_all_keys_rate_limited_short_circuits_and_settings_parses_keys(
+    monkeypatch: Any,
+) -> None:
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(429, json={"error": {"message": "rate limited"}})
+
+    monkeypatch.setenv("NIGHTWATCH_LLM_API_KEYS", "k1, k2")
+    monkeypatch.setenv("NIGHTWATCH_LLM_API_KEY", "legacy")
+    monkeypatch.setenv("NIGHTWATCH_LLM_MODELS", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("NIGHTWATCH_LLM_BASE_URL", "https://llm.example.test/v1")
+    settings = Settings.from_env()
+    assert settings.resolved_llm_api_keys == ("k1", "k2")
+    assert settings.llm_api_key == "k1"
+    assert settings.llm_timeout_seconds == 5.0
+
+    app = create_app(settings)
+    app.state.llm_transport = httpx2.MockTransport(handler)
+    client = TestClient(app)
+
+    rules = [
+        {
+            "id": "R-ALL-RL",
+            "priority": 10,
+            "enabled": True,
+            "text": "Unparseable wording all keys rate limited at 999.",
+        }
+    ]
+    r1 = client.post("/decide", json=_make_start(rules, session_id="S-ALL-RL-1"))
+    assert r1.status_code == 422
+    assert calls == 2
+
+    # Subsequent call during cooldown does not hammer the rate-limited keys again.
+    r2 = client.post("/decide", json=_make_start(rules, session_id="S-ALL-RL-2"))
+    assert r2.status_code == 422
+    assert calls == 2

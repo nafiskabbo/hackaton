@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx2
+import pytest
 
 from app.main import create_app
 
@@ -36,6 +37,8 @@ def _compare_field_by_field(expected: Any, actual: Any, path: str = "$") -> list
 
 def test_night_0_full_replay_with_ooo_wave() -> None:
     n0_path = Path(__file__).resolve().parents[2] / "problem_set" / "Night_Watch_Night_0.json"
+    if not n0_path.exists():
+        pytest.skip("problem_set/ is not part of the repository; Night 0 replay needs it")
     with n0_path.open() as f:
         night0 = json.load(f)
 

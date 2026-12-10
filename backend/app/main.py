@@ -24,6 +24,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = resolved
     app.state.registry = SessionRegistry()
     app.state.ruleset_cache = {}
+    app.state.llm_rate_limits = {}
     app.state.llm_transport = None
     app.state.metrics = RequestMetrics()
     app.include_router(health_router)

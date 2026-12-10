@@ -29,7 +29,7 @@ def _drain(session: Session) -> None:
         if ts_dt is None or (session.last_ts is not None and ts_dt <= session.last_ts):
             del session.buffer[seq]
             if not entry.future.done():
-                entry.future.set_exception(ApiError(400, "INVALID_FIELD"))
+                entry.future.set_result(ApiError(400, "INVALID_FIELD"))
             progressed = True
             break
 
@@ -49,11 +49,18 @@ def _drain(session: Session) -> None:
         session.signal_change()
 
 
+def _unwrap_future_result(result: Any) -> StoredOutcome:
+    if isinstance(result, ApiError):
+        raise result
+    return result
+
+
 async def process_sequenced_event(
     session: Session,
     payload: dict[str, Any],
     canonical: str,
     compiled_rules: Any = UNSET_COMPILED_RULES,
+    request_deadline: float | None = None,
 ) -> StoredOutcome:
     """Process one validated event with idempotency, ordering, and gap handling."""
 
@@ -89,13 +96,20 @@ async def process_sequenced_event(
             session.buffer[seq] = entry
             _drain(session)
             if entry.future.done():
-                return entry.future.result()
+                return _unwrap_future_result(entry.future.result())
             wait_event = session.notify_event
 
     if existing_future is not None:
+        if existing_future.done():
+            return _unwrap_future_result(existing_future.result())
         wait_limit = min(_MAX_WAIT_SECONDS, (session.gap_timeout_ms / 1000.0) + 1.0)
+        if request_deadline is not None:
+            wait_limit = min(wait_limit, request_deadline - time.monotonic())
+        if wait_limit <= 0:
+            raise ApiError(409, "STALE_SEQ")
         try:
-            return await asyncio.wait_for(asyncio.shield(existing_future), timeout=wait_limit)
+            res = await asyncio.wait_for(asyncio.shield(existing_future), timeout=wait_limit)
+            return _unwrap_future_result(res)
         except TimeoutError as exc:
             raise ApiError(409, "STALE_SEQ") from exc
 
@@ -103,6 +117,8 @@ async def process_sequenced_event(
         entry.arrival + (session.gap_timeout_ms / 1000.0),
         entry.arrival + _MAX_WAIT_SECONDS,
     )
+    if request_deadline is not None:
+        deadline = min(deadline, request_deadline)
 
     while True:
         remaining = deadline - time.monotonic()
@@ -112,7 +128,7 @@ async def process_sequenced_event(
 
         async with session.lock:
             if entry.future.done():
-                return entry.future.result()
+                return _unwrap_future_result(entry.future.result())
 
             if time.monotonic() >= deadline:
                 if session.buffer:
@@ -123,7 +139,7 @@ async def process_sequenced_event(
                         session.next_seq = lowest
                 _drain(session)
                 if entry.future.done():
-                    return entry.future.result()
+                    return _unwrap_future_result(entry.future.result())
                 # Another buffered earlier seq may have failed validation (e.g. ts order);
                 # update deadline or fail safely if past request budget.
                 if seq < session.next_seq:
@@ -133,4 +149,6 @@ async def process_sequenced_event(
                     time.monotonic() + (session.gap_timeout_ms / 1000.0),
                     entry.arrival + _MAX_WAIT_SECONDS,
                 )
+                if request_deadline is not None:
+                    deadline = min(deadline, request_deadline)
             wait_event = session.notify_event

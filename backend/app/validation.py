@@ -117,7 +117,7 @@ def _validate_customer(payload: dict[str, Any]) -> None:
             "home_geo",
         ),
     )
-    if not _is_nonempty_str(cust["id"]):
+    if not isinstance(cust["id"], str):
         raise ApiError(400, "INVALID_FIELD")
     if not isinstance(cust["segment"], str) or cust["segment"] not in SEGMENTS:
         raise ApiError(400, "INVALID_FIELD")
@@ -129,7 +129,7 @@ def _validate_customer(payload: dict[str, Any]) -> None:
         raise ApiError(400, "INVALID_FIELD")
     if not _is_strict_int(cust["avg_monthly_out"]) or cust["avg_monthly_out"] < 0:
         raise ApiError(400, "INVALID_FIELD")
-    if not _is_nonempty_str(cust["home_geo"]):
+    if not isinstance(cust["home_geo"], str):
         raise ApiError(400, "INVALID_FIELD")
 
 
@@ -139,9 +139,9 @@ def _validate_counterparty(payload: dict[str, Any]) -> None:
     if "first_seen" not in cp:
         raise ApiError(400, "MISSING_FIELD")
 
-    if not _is_nonempty_str(cp["account_id"]):
+    if not isinstance(cp["account_id"], str):
         raise ApiError(400, "INVALID_FIELD")
-    if not _is_nonempty_str(cp["bank"]):
+    if not isinstance(cp["bank"], str):
         raise ApiError(400, "INVALID_FIELD")
     if not isinstance(cp["name"], str):
         raise ApiError(400, "INVALID_FIELD")
@@ -152,20 +152,20 @@ def _validate_counterparty(payload: dict[str, Any]) -> None:
 def _validate_merchant(payload: dict[str, Any]) -> None:
     merchant = _require_dict(payload, "merchant")
     _require_fields(merchant, ("id", "category", "country"))
-    if not _is_nonempty_str(merchant["id"]):
+    if not isinstance(merchant["id"], str):
         raise ApiError(400, "INVALID_FIELD")
-    if not _is_nonempty_str(merchant["category"]):
+    if not isinstance(merchant["category"], str):
         raise ApiError(400, "INVALID_FIELD")
-    if not _is_nonempty_str(merchant["country"]):
+    if not isinstance(merchant["country"], str):
         raise ApiError(400, "INVALID_FIELD")
 
 
 def _validate_beneficiary(payload: dict[str, Any]) -> None:
     benef = _require_dict(payload, "beneficiary")
     _require_fields(benef, ("account_id", "bank", "name"))
-    if not _is_nonempty_str(benef["account_id"]):
+    if not isinstance(benef["account_id"], str):
         raise ApiError(400, "INVALID_FIELD")
-    if not _is_nonempty_str(benef["bank"]):
+    if not isinstance(benef["bank"], str):
         raise ApiError(400, "INVALID_FIELD")
     if not isinstance(benef["name"], str):
         raise ApiError(400, "INVALID_FIELD")
@@ -276,15 +276,15 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
 
     if event_type == "DEVICE_CHANGE":
         _require_fields(payload, ("old_device_id", "new_device_id"))
-        if not _is_nonempty_str(payload["old_device_id"]) or not _is_nonempty_str(
-            payload["new_device_id"]
+        if not isinstance(payload["old_device_id"], str) or not isinstance(
+            payload["new_device_id"], str
         ):
             raise ApiError(400, "INVALID_FIELD")
         return
 
     if event_type == "LOGIN":
         _require_fields(payload, ("device_id", "geo", "success"))
-        if not _is_nonempty_str(payload["device_id"]) or not _is_nonempty_str(payload["geo"]):
+        if not isinstance(payload["device_id"], str) or not isinstance(payload["geo"], str):
             raise ApiError(400, "INVALID_FIELD")
         if not isinstance(payload["success"], bool):
             raise ApiError(400, "INVALID_FIELD")
@@ -292,7 +292,7 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
 
     if event_type == "PASSWORD_RESET":
         _require_fields(payload, ("device_id", "method"))
-        if not _is_nonempty_str(payload["device_id"]) or not _is_nonempty_str(payload["method"]):
+        if not isinstance(payload["device_id"], str) or not isinstance(payload["method"], str):
             raise ApiError(400, "INVALID_FIELD")
         return
 
@@ -302,19 +302,19 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
 
     # All remaining event types are money events (account_id + amount)
     _require_fields(payload, ("account_id", "amount"))
-    if not _is_nonempty_str(payload["account_id"]):
+    if not isinstance(payload["account_id"], str):
         raise ApiError(400, "INVALID_FIELD")
 
     if event_type == "SALARY_CREDIT":
         _require_fields(payload, ("source",))
-        if not _is_nonempty_str(payload["source"]):
+        if not isinstance(payload["source"], str):
             raise ApiError(400, "INVALID_FIELD")
         _validate_positive_amount(payload)
         return
 
     if event_type == "REMITTANCE_IN":
         _require_fields(payload, ("source_country",))
-        if not _is_nonempty_str(payload["source_country"]):
+        if not isinstance(payload["source_country"], str):
             raise ApiError(400, "INVALID_FIELD")
         _validate_positive_amount(payload)
         return
@@ -324,7 +324,7 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
         _validate_counterparty(payload)
         if not isinstance(payload["rail"], str) or payload["rail"] not in RAILS:
             raise ApiError(400, "INVALID_FIELD")
-        if not _is_nonempty_str(payload["device_id"]) or not _is_nonempty_str(payload["geo"]):
+        if not isinstance(payload["device_id"], str) or not isinstance(payload["geo"], str):
             raise ApiError(400, "INVALID_FIELD")
         _validate_optional_memo(payload)
         _validate_positive_amount(payload)
@@ -332,7 +332,7 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
 
     if event_type == "MFS_CASHOUT":
         _require_fields(payload, ("agent_id", "geo"))
-        if not _is_nonempty_str(payload["agent_id"]) or not _is_nonempty_str(payload["geo"]):
+        if not isinstance(payload["agent_id"], str) or not isinstance(payload["geo"], str):
             raise ApiError(400, "INVALID_FIELD")
         _validate_optional_memo(payload)
         _validate_positive_amount(payload)
@@ -341,7 +341,7 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
     if event_type == "CARD_TXN":
         _require_fields(payload, ("card_id", "entry_mode"))
         _validate_merchant(payload)
-        if not _is_nonempty_str(payload["card_id"]):
+        if not isinstance(payload["card_id"], str):
             raise ApiError(400, "INVALID_FIELD")
         if not isinstance(payload["entry_mode"], str) or payload["entry_mode"] not in ENTRY_MODES:
             raise ApiError(400, "INVALID_FIELD")
@@ -350,7 +350,7 @@ def validate_event_fields(payload: dict[str, Any]) -> None:
 
     if event_type == "BILL_PAY":
         _require_fields(payload, ("biller_category",))
-        if not _is_nonempty_str(payload["biller_category"]):
+        if not isinstance(payload["biller_category"], str):
             raise ApiError(400, "INVALID_FIELD")
         _validate_positive_amount(payload)
         return

@@ -871,6 +871,22 @@ def _parse_value_list(raw: str, quotes: list[str]) -> list[Any]:
     return [_parse_value_token(item, quotes) for item in items]
 
 
+def _slug(text: str) -> str:
+    """Stable name for a fact the keyword table does not define."""
+
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "metric"
+
+
+# Words that mark a concept outside the keyword table, so the clause must read a
+# missing fact rather than bind to a real field (Rule Language 1.6.5).
+_UNKNOWN_METRIC_RE = re.compile(
+    r"\b(?:score|rating|tier|velocity|index|reputation|risk)\b"
+)
+_FOREIGN_CURRENCY_RE = re.compile(
+    r"\b(?:usd|dollars?|eur|euros?|gbp|pounds?|currency)\b"
+)
+
+
 def _resolve_feature_by_phrase(phrase: str) -> str | None:
     """Resolve feature/built-in/event-field phrase to a keyword or unknown.<slug>."""
 
@@ -917,12 +933,21 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
     if ("minutes" in low or "mins" in low) and "beneficiary" in low:
         return "counterparty.mins_since_beneficiary_add"
 
+    # Concepts the keyword table does not define read as a missing fact (Rule
+    # Language 1.6.5). Checked before the generic field branches so that a
+    # phrase such as "the merchant's reputation score" is not captured by the
+    # merchant branch below.
+    if _UNKNOWN_METRIC_RE.search(low):
+        return f"unknown.{_slug(low)}"
+
     # 2. Event fields
     if (
         re.search(r"\b(?:the\s+)?(?:transaction\s+|transfer\s+|payment\s+)?amount\b", low)
         and win is None
         and not any(w in low for w in ("largest", "sum", "total", "average"))
     ):
+        if _FOREIGN_CURRENCY_RE.search(low):
+            return f"unknown.{_slug(low)}"
         return "event.amount"
     if "event type" in low or "type of event" in low:
         return "event.type"
@@ -943,23 +968,34 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
             return "event.customer.home_geo"
         if "customer id" in low or low in ("the customer", "customer"):
             return "event.customer.id"
-    if "rail" in low:
+    if "rail" in low and win is None and "number of" not in low:
         return "event.rail"
     if "memo" in low and any(w in low for w in ("last", "latest", "previous", "earlier")):
         if "cash-out" in low or "cashout" in low or "outgoing" in low:
             return "f.last_out_memo"
         return "f.last_memo"
-    if "memo" in low:
+    if "memo" in low and win is None and "length" not in low and "number of" not in low:
         return "event.memo"
     if "merchant" in low:
         if "category" in low or "sells" in low:
             return "event.merchant.category"
         if "country" in low:
             return "event.merchant.country"
-        return "event.merchant.id"
+        if re.search(r"\bmerchant(?:'s)?\s+(?:id|identifier|account|name)\b", low) or low in (
+            "the merchant",
+            "merchant",
+            "the merchant's id",
+        ):
+            return "event.merchant.id"
+        return f"unknown.{_slug(low)}"
     if "entry mode" in low or "how the card was used" in low:
         return "event.entry_mode"
-    if "biller" in low or "kind of bill" in low:
+    if (
+        ("biller" in low or "kind of bill" in low)
+        and win is None
+        and "number of" not in low
+        and "different" not in low
+    ):
         return "event.biller_category"
     if "source country" in low or "remittance came from" in low:
         return "event.source_country"
@@ -974,14 +1010,43 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
             return "event.counterparty.first_seen"
         if "senders" in low or "different" in low or "payers" in low:
             pass
-        else:
+        elif win is None and "number of" not in low and (
+            re.search(
+                r"\b(?:payee|counterparty)(?:'s)?\s+(?:account(?:\s+id)?|id|identifier)\b", low
+            )
+            or low
+            in (
+                "the payee",
+                "payee",
+                "the counterparty",
+                "counterparty",
+                "the payee's account",
+                "the counterparty's account",
+            )
+        ):
             return "event.counterparty.account_id"
+        else:
+            return f"unknown.{_slug(low)}"
     if "beneficiary" in low:
         if "bank" in low:
             return "event.beneficiary.bank"
         if "name" in low:
             return "event.beneficiary.name"
-        return "event.beneficiary.account_id"
+        if win is None and "number of" not in low and (
+            re.search(
+                r"\bbeneficiary(?:'s)?\s+(?:account(?:\s+id)?|id|identifier)\b", low
+            )
+            or low
+            in (
+                "the beneficiary",
+                "beneficiary",
+                "the saved payee",
+                "the added payee",
+                "the account saved as a payee",
+            )
+        ):
+            return "event.beneficiary.account_id"
+        return f"unknown.{_slug(low)}"
     if "old device" in low or "device before" in low:
         return "event.old_device_id"
     if "new device" in low or "device after" in low:
@@ -993,7 +1058,15 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
             return "f.last_reset_method"
         return "event.method"
     if "agent" in low and ("different" not in low and "number of" not in low and win is None):
-        return "event.agent_id"
+        if re.search(r"\bagent(?:'s)?\s+(?:id|identifier)\b", low) or low in (
+            "the agent",
+            "agent",
+            "the mfs agent",
+            "mfs agent",
+            "the mfs agent who paid the cash out",
+        ):
+            return "event.agent_id"
+        return f"unknown.{_slug(low)}"
     if "card" in low and ("id" in low or "card used" in low) and win is None:
         return "event.card_id"
     if (
@@ -1006,10 +1079,16 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
     if (
         any(w in low for w in ("geo", "city", "district", "where this event"))
         and win is None
+        and not any(
+            w in low
+            for w in ("payee", "counterparty", "agent", "merchant", "beneficiary", "number of")
+        )
     ):
         return "event.geo"
     if "whether the login worked" in low or "login success" in low or "login succeeded" in low:
         return "event.success"
+    if "ref_seq" in low or ("seq" in low and ("earlier event" in low or "verdict" in low)):
+        return "event.ref_seq"
     if "verdict" in low:
         return "event.verdict"
 
@@ -1114,9 +1193,114 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
             return "f.dev_big_60m" if win == 60 else f"unknown.dev_big_{win}m"
 
     # Unknown metric concepts (e.g. "risk score", "credit score", etc.) -> missing fact
-    if any(w in low for w in ("score", "rating", "tier", "velocity", "index")):
-        slug = re.sub(r"[^a-z0-9]+", "_", low).strip("_")
-        return f"unknown.{slug or 'metric'}"
+    if _UNKNOWN_METRIC_RE.search(low):
+        return f"unknown.{_slug(low)}"
+
+    return None
+
+
+_UNDEFINED_OPERATORS: tuple[tuple[str, str], ...] = (
+    (r"is\s+not\s+equal\s+to|is\s+something\s+other\s+than", "neq"),
+    (r"is\s+at\s+least|at\s+least", "gte"),
+    (r"is\s+no\s+more\s+than|is\s+at\s+most", "lte"),
+    (r"is\s+(?:strictly\s+)?more\s+than|is\s+greater\s+than", "gt"),
+    (r"is\s+(?:strictly\s+)?less\s+than", "lt"),
+    (r"is\s+equal\s+to|equals|is|was", "eq"),
+)
+
+_UNIT_SUFFIX = r"(?:\s+(?:taka|minutes|mins|days|hours|times))?"
+
+
+def _undefined_leaf(clause: str, quotes: list[str]) -> dict[str, Any] | None:
+    """Compile a clause whose fact the keyword table does not define.
+
+    Rule Language 1.6.5: such a clause reads a missing fact and the rule never
+    matches. It must not be rejected, and it must not bind to a real field.
+    Returns ``None`` when the clause cannot be read at all, so the caller can
+    fall back to the model.
+    """
+
+    s = _strip_outer_punct(clause)
+
+    m_missing = re.match(r"^(.+?)\s+is\s+(?:missing\s+or\s+null|null\s+or\s+missing)$", s, re.I)
+    if m_missing:
+        subject = m_missing.group(1).strip()
+        fact = _resolve_feature_by_phrase(subject)
+        if fact is None or fact.startswith("unknown."):
+            return {"fact": fact or f"unknown.{_slug(subject)}", "op": "is_missing", "value": None}
+        return None
+
+    list_patterns: tuple[tuple[str, str], ...] = (
+        (
+            r"^(.+?)\s+contains\s+any\s+of(?:\s+these)?(?:\s*,?\s*ignoring\s+case)?\s*:\s*(.+)$",
+            "contains_any",
+        ),
+        (
+            r"^(.+?)\s+is\s+none\s+of(?:\s+(?:these|the\s+following))?\s*(?::\s*|\s+)(.+)$",
+            "not_in",
+        ),
+        (
+            r"^(.+?)\s+is\s+(?:one|any\s+one)\s+of(?:\s+(?:these|the\s+following))?\s*(?::\s*|\s+)(.+)$",
+            "in",
+        ),
+    )
+    for pat, op_name in list_patterns:
+        m_list = re.match(pat, s, flags=re.IGNORECASE)
+        if not m_list:
+            continue
+        subject = m_list.group(1).strip()
+        fact = _resolve_feature_by_phrase(subject)
+        if fact is not None and not fact.startswith("unknown."):
+            return None
+        try:
+            vals = _parse_value_list(m_list.group(2), quotes)
+        except CompilationError:
+            return None
+        if op_name == "contains_any" and not all(isinstance(v, str) for v in vals):
+            return None
+        return {"fact": fact or f"unknown.{_slug(subject)}", "op": op_name, "value": vals}
+
+    for op_pat, op_name in _UNDEFINED_OPERATORS:
+        matches = list(re.finditer(rf"\s+(?:{op_pat})\s+", s, flags=re.IGNORECASE))
+        for m in reversed(matches):
+            subject = s[: m.start()].strip()
+            raw = s[m.end() :].strip()
+            if not subject or not raw:
+                continue
+
+            fact = _resolve_feature_by_phrase(subject)
+            if fact is not None and not fact.startswith("unknown."):
+                # A real keyword we could not read with this operator: let the
+                # normal path decide instead of silently turning it into a miss.
+                return None
+
+            m_suffix = re.match(rf"^(-?\d+){_UNIT_SUFFIX}\s+or\s+(more|less)$", raw, re.IGNORECASE)
+            if m_suffix:
+                op = "gte" if m_suffix.group(2).lower() == "more" else "lte"
+                return {
+                    "fact": fact or f"unknown.{_slug(subject)}",
+                    "op": op,
+                    "value": int(m_suffix.group(1)),
+                }
+
+            m_number = re.match(rf"^(-?\d+){_UNIT_SUFFIX}$", raw, re.IGNORECASE)
+            if m_number:
+                return {
+                    "fact": fact or f"unknown.{_slug(subject)}",
+                    "op": op_name,
+                    "value": int(m_number.group(1)),
+                }
+
+            try:
+                value = _parse_value_token(raw, quotes)
+            except CompilationError:
+                continue
+            if _is_strict_int(value) or isinstance(value, str):
+                return {
+                    "fact": fact or f"unknown.{_slug(subject)}",
+                    "op": op_name,
+                    "value": value,
+                }
 
     return None
 
@@ -1170,6 +1354,46 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
         return {"fact": "event.rail", "op": "eq", "value": m_rail.group(1).upper()}
     if re.match(r"^(?:it's|it\s+is)\s+an?\s+internal\s+transfer$", low):
         return {"fact": "event.rail", "op": "eq", "value": "INTERNAL"}
+    m_entry = re.match(
+        r"^(?:the\s+card\s+was\s+used\s+(?:with\s+)?(?:entry\s+mode\s+)?|"
+        r"entry\s+mode\s+is\s+|how\s+the\s+card\s+was\s+used\s+is\s+)"
+        r"(online|pos|point\s+of\s+sale)$",
+        low,
+    )
+    if m_entry:
+        mode = "POS" if m_entry.group(1).startswith(("pos", "point")) else "ONLINE"
+        return {"fact": "event.entry_mode", "op": "eq", "value": mode}
+    # Quoted values must be read from the case-preserving text, because the
+    # quote placeholders (__Q0__) are case sensitive.
+    m_source_country = re.match(
+        r"^(?:the\s+)?(?:incoming\s+)?remittance\s+came\s+from\s+(.+)$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m_source_country:
+        return {
+            "fact": "event.source_country",
+            "op": "eq",
+            "value": _parse_value_token(m_source_country.group(1), quotes),
+        }
+    m_source = re.match(
+        r"^(?:the\s+)?salary\s+(?:was\s+)?paid\s+by\s+(.+)$", s, flags=re.IGNORECASE
+    )
+    if m_source:
+        return {
+            "fact": "event.source",
+            "op": "eq",
+            "value": _parse_value_token(m_source.group(1), quotes),
+        }
+    m_biller = re.match(
+        r"^(?:the\s+)?kind\s+of\s+bill\s+is\s+(.+)$", s, flags=re.IGNORECASE
+    )
+    if m_biller:
+        return {
+            "fact": "event.biller_category",
+            "op": "eq",
+            "value": _parse_value_token(m_biller.group(1), quotes),
+        }
     m_seg = re.match(
         r"^the\s+customer\s+is\s+(?:an?\s+)?"
         r"(elderly|student|salaried|business|expat\s+family|general)(?:\s+customer)?$",
@@ -1324,14 +1548,26 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
         (r"\s+(?:is|was)\s+", "eq"),
     )
     for op_pat, op_name in binary_patterns:
-        m_bin = re.match(rf"^(.+?){op_pat}(.+)$", s, flags=re.IGNORECASE)
-        if m_bin:
-            fact_kw = _resolve_feature_by_phrase(m_bin.group(1))
-            if fact_kw is not None:
-                val = _parse_value_token(m_bin.group(2), quotes)
-                if op_name in NUMERIC_OPS and not _is_strict_int(val):
-                    raise CompilationError("Non-integer numeric comparison")
-                return {"fact": fact_kw, "op": op_name, "value": val}
+        matches = list(re.finditer(op_pat, s, flags=re.IGNORECASE))
+        for m_bin in reversed(matches):
+            subject = s[: m_bin.start()].strip()
+            raw_val = s[m_bin.end() :].strip()
+            if not subject or not raw_val:
+                continue
+            fact_kw = _resolve_feature_by_phrase(subject)
+            if fact_kw is None:
+                continue
+            try:
+                val = _parse_value_token(raw_val, quotes)
+            except CompilationError:
+                continue
+            if op_name in NUMERIC_OPS and not _is_strict_int(val):
+                raise CompilationError("Non-integer numeric comparison")
+            return {"fact": fact_kw, "op": op_name, "value": val}
+
+    undefined = _undefined_leaf(clause, quotes)
+    if undefined is not None:
+        return undefined
 
     raise CompilationError(f"Cannot parse leaf clause: {clause}")
 

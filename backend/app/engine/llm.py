@@ -20,7 +20,9 @@ from app.engine.rules import (
 logger = logging.getLogger("nightwatch.compiler")
 
 _MAX_CACHE_ENTRIES = 2048
+_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 _RULESET_CACHE: dict[str, list[CompiledRule] | None] = {}
+_RATE_LIMITS: dict[tuple[str, str], float] = {}
 
 _COMPACT_KEYWORD_TABLE: str = "\n".join(
     [
@@ -57,12 +59,24 @@ _SYSTEM_PROMPT = (
 )
 
 
+def _cache_get(
+    cache: dict[str, list[CompiledRule] | None],
+    key: str,
+) -> tuple[bool, list[CompiledRule] | None]:
+    if key not in cache:
+        return False, None
+    value = cache.pop(key)
+    cache[key] = value
+    return True, value
+
+
 def _cache_put(
     cache: dict[str, list[CompiledRule] | None],
     key: str,
     value: list[CompiledRule] | None,
 ) -> None:
-    if len(cache) >= _MAX_CACHE_ENTRIES and key not in cache:
+    cache.pop(key, None)
+    if len(cache) >= _MAX_CACHE_ENTRIES:
         oldest_key = next(iter(cache))
         del cache[oldest_key]
     cache[key] = value
@@ -134,18 +148,31 @@ def validate_llm_ruleset_response(
     return compiled
 
 
+def _retry_after_seconds(resp: httpx2.Response) -> float:
+    raw = resp.headers.get("retry-after")
+    if raw is not None:
+        try:
+            return max(5.0, min(300.0, float(raw)))
+        except ValueError:
+            pass
+    return _RATE_LIMIT_COOLDOWN_SECONDS
+
+
 async def compile_ruleset_with_fallback(
     ruleset: dict[str, Any],
     settings: Settings,
     cache: dict[str, list[CompiledRule] | None] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
+    rate_limit_state: dict[tuple[str, str], float] | None = None,
 ) -> list[CompiledRule] | None:
-    """Compile a ruleset using deterministic parser first, then ordered LLM fallback models."""
+    """Compile a ruleset using deterministic parser first, then ordered LLM fallback."""
 
     active_cache = cache if cache is not None else _RULESET_CACHE
+    active_rate_limits = rate_limit_state if rate_limit_state is not None else _RATE_LIMITS
     key = ruleset_cache_key(ruleset)
-    if key in active_cache:
-        return active_cache[key]
+    hit, cached = _cache_get(active_cache, key)
+    if hit:
+        return cached
 
     t0 = time.monotonic()
     det = compile_ruleset_deterministic(ruleset)
@@ -168,6 +195,21 @@ async def compile_ruleset_with_fallback(
         _cache_put(active_cache, key, None)
         return None
 
+    api_keys = settings.resolved_llm_api_keys or ("",)
+    now = time.monotonic()
+    active_pairs = [
+        (model_name, key_idx, api_key)
+        for model_name in settings.llm_models
+        for key_idx, api_key in enumerate(api_keys, start=1)
+        if active_rate_limits.get((model_name, api_key), 0.0) <= now
+    ]
+    if not active_pairs:
+        logger.warning(
+            "ruleset_compile_failed version=%s compiler=llm reason=rate_limited_cooldown",
+            ruleset.get("version"),
+        )
+        return None
+
     user_payload = {
         "version": ruleset.get("version"),
         "default": ruleset.get("default"),
@@ -183,70 +225,104 @@ async def compile_ruleset_with_fallback(
     }
     user_json = json.dumps(user_payload, ensure_ascii=False)
     url = f"{settings.llm_base_url}/chat/completions"
-    headers = {"Content-Type": "application/json"}
-    if settings.llm_api_key:
-        headers["Authorization"] = f"Bearer {settings.llm_api_key}"
 
     deadline = t0 + settings.llm_timeout_seconds
-    total_models = len(settings.llm_models)
+    total_pairs = len(active_pairs)
+    saw_transient_failure = False
 
-    for idx, model_name in enumerate(settings.llm_models):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.05:
-            break
-        # Reserve part of the budget if another fallback model remains after this one.
-        if idx < total_models - 1:
-            attempt_timeout = min(remaining, max(0.2, settings.llm_timeout_seconds * 0.55))
-        else:
-            attempt_timeout = remaining
+    async with httpx2.AsyncClient(transport=transport) as client:
+        for idx, (model_name, key_idx, api_key) in enumerate(active_pairs):
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
 
-        body = {
-            "model": model_name,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_json},
-            ],
-        }
-        attempt_t0 = time.monotonic()
-        try:
-            async with httpx2.AsyncClient(
-                timeout=attempt_timeout, transport=transport
-            ) as client:
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                compiled = validate_llm_ruleset_response(content, ruleset)
-        except (
-            httpx2.HTTPError,
-            KeyError,
-            IndexError,
-            TypeError,
-            ValueError,
-            CompilationError,
-        ) as exc:
-            attempt_ms = round((time.monotonic() - attempt_t0) * 1000, 2)
-            logger.warning(
-                "ruleset_compile_attempt_failed version=%s model=%s latency_ms=%.2f err=%s",
-                ruleset.get("version"),
-                model_name,
-                attempt_ms,
-                type(exc).__name__,
-            )
-            continue
+            for attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.05:
+                    saw_transient_failure = True
+                    break
+                # Reserve part of the budget if another fallback pair remains after this one.
+                if idx < total_pairs - 1:
+                    attempt_timeout = min(
+                        remaining, max(0.5, settings.llm_timeout_seconds * 0.6)
+                    )
+                else:
+                    attempt_timeout = remaining
 
-        total_ms = round((time.monotonic() - t0) * 1000, 2)
-        logger.info(
-            "ruleset_compiled version=%s compiler=llm model=%s latency_ms=%.2f rules=%d",
-            ruleset.get("version"),
-            model_name,
-            total_ms,
-            len(compiled),
-        )
-        _cache_put(active_cache, key, compiled)
-        return compiled
+                body = {
+                    "model": model_name,
+                    "temperature": 0,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": _SYSTEM_PROMPT},
+                        {"role": "user", "content": user_json},
+                    ],
+                }
+                attempt_t0 = time.monotonic()
+                try:
+                    resp = await client.post(
+                        url, headers=headers, json=body, timeout=attempt_timeout
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    compiled = validate_llm_ruleset_response(content, ruleset)
+                except (
+                    httpx2.HTTPError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                    ValueError,
+                    CompilationError,
+                ) as exc:
+                    attempt_ms = round((time.monotonic() - attempt_t0) * 1000, 2)
+                    status_code = (
+                        exc.response.status_code
+                        if isinstance(exc, httpx2.HTTPStatusError)
+                        else None
+                    )
+                    is_429 = status_code == 429
+                    is_5xx = status_code is not None and 500 <= status_code < 600
+                    is_transient = is_429 or is_5xx or isinstance(
+                        exc, (httpx2.TimeoutException, httpx2.TransportError)
+                    )
+                    if is_transient:
+                        saw_transient_failure = True
+                    if is_429 and isinstance(exc, httpx2.HTTPStatusError):
+                        active_rate_limits[(model_name, api_key)] = (
+                            time.monotonic() + _retry_after_seconds(exc.response)
+                        )
+                    logger.warning(
+                        "ruleset_compile_attempt_failed version=%s model=%s key=%d attempt=%d "
+                        "status=%s latency_ms=%.2f err=%s",
+                        ruleset.get("version"),
+                        model_name,
+                        key_idx,
+                        attempt + 1,
+                        status_code if status_code is not None else "-",
+                        attempt_ms,
+                        type(exc).__name__,
+                    )
+                    # Never retry on rate limit (429): fall back immediately to next key/model.
+                    if is_5xx and attempt == 0 and (deadline - time.monotonic()) > 0.2:
+                        continue
+                    break
+
+                total_ms = round((time.monotonic() - t0) * 1000, 2)
+                logger.info(
+                    "ruleset_compiled version=%s compiler=llm model=%s key=%d "
+                    "latency_ms=%.2f rules=%d",
+                    ruleset.get("version"),
+                    model_name,
+                    key_idx,
+                    total_ms,
+                    len(compiled),
+                )
+                _cache_put(active_cache, key, compiled)
+                return compiled
+
+            if (deadline - time.monotonic()) <= 0.05:
+                break
 
     total_ms = round((time.monotonic() - t0) * 1000, 2)
     logger.warning(
@@ -254,5 +330,6 @@ async def compile_ruleset_with_fallback(
         ruleset.get("version"),
         total_ms,
     )
-    _cache_put(active_cache, key, None)
+    if not saw_transient_failure:
+        _cache_put(active_cache, key, None)
     return None
