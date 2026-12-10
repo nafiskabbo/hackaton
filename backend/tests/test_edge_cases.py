@@ -660,3 +660,13 @@ def test_request_budget_caps_gap_wait(monkeypatch: Any) -> None:
     assert resp.status_code == 200
     assert resp.json()["decision"] == "ACK"
     assert elapsed < 2.0
+
+
+def test_deeply_nested_json_returns_malformed_json_not_500() -> None:
+    client = TestClient(_app())
+    deep_body = b'{"a":' + b"[" * 500_000 + b"]" * 500_000 + b"}"
+    resp = client.post(
+        "/decide", content=deep_body, headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 400
+    assert resp.json() == {"error": "MALFORMED_JSON"}

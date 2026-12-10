@@ -17,8 +17,8 @@ from app.models.events import (
     VERDICTS,
 )
 
-_DHAKA_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DHAKA_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00\Z")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -61,7 +61,7 @@ def parse_json_object(raw_body: bytes) -> dict[str, Any]:
     try:
         text = raw_body.decode("utf-8")
         parsed = json.loads(text, parse_constant=_reject_json_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ApiError(400, "MALFORMED_JSON") from exc
 
     if not isinstance(parsed, dict):

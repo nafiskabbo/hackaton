@@ -617,3 +617,55 @@ def test_llm_all_keys_rate_limited_short_circuits_and_settings_parses_keys(
     r2 = client.post("/decide", json=_make_start(rules, session_id="S-ALL-RL-2"))
     assert r2.status_code == 422
     assert calls == 2
+
+
+def test_duplicate_and_mismatch_session_start_or_rules_update_skip_llm() -> None:
+    calls = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return httpx2.Response(500, json={"error": "transient"})
+
+    app = create_app(_settings_with_llm(models=("gemini-3.5-flash-lite",)))
+    app.state.llm_transport = httpx2.MockTransport(handler)
+    client = TestClient(app)
+
+    start_ev = _make_start(
+        [
+            {
+                "id": "R-TRANSIENT",
+                "priority": 10,
+                "enabled": True,
+                "text": "Unparseable wording transient 500 on start.",
+            }
+        ],
+        session_id="S-DUP-422",
+    )
+    r1 = client.post("/decide", json=start_ev)
+    assert r1.status_code == 422
+    assert r1.json() == {"error": "COMPILATION_FAILED"}
+    assert calls == 2  # 1 initial + 1 retry on 5xx
+
+    # Duplicate seq=1 returns stored 422 without calling LLM again, even though 5xx was not cached.
+    r1_dup = client.post("/decide", json=start_ev)
+    assert r1_dup.status_code == 422
+    assert r1_dup.json() == {"error": "COMPILATION_FAILED"}
+    assert calls == 2
+
+    # Mismatching seq=1 returns 409 PAYLOAD_MISMATCH without calling LLM.
+    mismatch = _make_start(
+        [
+            {
+                "id": "R-OTHER",
+                "priority": 10,
+                "enabled": True,
+                "text": "Different unparseable rule at seq 1.",
+            }
+        ],
+        session_id="S-DUP-422",
+    )
+    r1_mismatch = client.post("/decide", json=mismatch)
+    assert r1_mismatch.status_code == 409
+    assert r1_mismatch.json() == {"error": "PAYLOAD_MISMATCH"}
+    assert calls == 2

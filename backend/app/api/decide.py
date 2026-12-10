@@ -76,7 +76,12 @@ async def decide(request: Request) -> JSONResponse:
                 raise ApiError(400, "UNKNOWN_SESSION")
             validate_event_fields(payload)
             validate_accounts(payload, session.accounts.keys())
-            if event_type == "RULES_UPDATE":
+            if (
+                event_type == "RULES_UPDATE"
+                and seq not in session.payloads
+                and seq >= session.next_seq
+                and seq not in session.buffer
+            ):
                 compiled_rules = await compile_ruleset_with_fallback(
                     payload["rules"],
                     request.app.state.settings,
@@ -86,14 +91,25 @@ async def decide(request: Request) -> JSONResponse:
                 )
         else:
             validate_event_fields(payload)
-            compiled_rules = await compile_ruleset_with_fallback(
-                payload["config"]["rules"],
-                request.app.state.settings,
-                cache=request.app.state.ruleset_cache,
-                transport=request.app.state.llm_transport,
-                rate_limit_state=request.app.state.llm_rate_limits,
-            )
-            session = registry.get_or_create_for_start(session_id, payload["config"])
+            existing = registry.get(session_id)
+            if (
+                existing is not None
+                and (
+                    seq in existing.payloads
+                    or seq < existing.next_seq
+                    or seq in existing.buffer
+                )
+            ):
+                session = existing
+            else:
+                compiled_rules = await compile_ruleset_with_fallback(
+                    payload["config"]["rules"],
+                    request.app.state.settings,
+                    cache=request.app.state.ruleset_cache,
+                    transport=request.app.state.llm_transport,
+                    rate_limit_state=request.app.state.llm_rate_limits,
+                )
+                session = registry.get_or_create_for_start(session_id, payload["config"])
 
         canonical = canonical_payload(payload)
         outcome = await process_sequenced_event(

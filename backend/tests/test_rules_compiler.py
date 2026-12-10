@@ -314,3 +314,110 @@ def test_undefined_facts_never_bind_to_real_fields() -> None:
         )
     )
     assert ref_seq_rule.when == {"fact": "event.ref_seq", "op": "eq", "value": 2}
+
+
+def test_keyword_table_disambiguation_and_compound_clauses() -> None:
+    cases = [
+        (
+            "If the number of different customers among earlier logins or transfers of the same "
+            "device in the 60 minutes before this event is 2 or more, then hold it for the "
+            "analysts as mule activity, and keep checking the rest.",
+            {"fact": "f.dev_people_60m", "op": "gte", "value": 2},
+        ),
+        (
+            "If the memo of the latest earlier transfer or MFS cash-out of the same account "
+            'contains any of these, ignoring case: "test", then hold it for the analysts as '
+            "social engineering scam, and keep checking the rest.",
+            {"fact": "f.last_out_memo", "op": "contains_any", "value": ["test"]},
+        ),
+        (
+            "If the method of the latest earlier password reset of the same customer is "
+            '"CALL_CENTER", then hold it for the analysts as account takeover, and keep '
+            "checking the rest.",
+            {"fact": "f.last_reset_method", "op": "eq", "value": "CALL_CENTER"},
+        ),
+        (
+            "If the sum of amounts of earlier transfers of the same account whose payee first "
+            "seen is missing or null in the 90 minutes before this event is 50000 or more, "
+            "then hold it for the analysts as mule activity, and keep checking the rest.",
+            {"fact": "f.out_new_sum_90m", "op": "gte", "value": 50000},
+        ),
+        (
+            'If the customer\'s home city is "Dhaka", then approve it with no fraud reason, '
+            "and keep checking the rest.",
+            {"fact": "event.customer.home_geo", "op": "eq", "value": "Dhaka"},
+        ),
+        (
+            "If where this event was made is not the customer's home city, then hold it for "
+            "the analysts as account takeover, and keep checking the rest.",
+            {"fact": "txn.geo_is_home", "op": "eq", "value": False},
+        ),
+        (
+            "If days since the customer's account was opened is less than 30, then hold it "
+            "for the analysts as mule activity, and keep checking the rest.",
+            {"fact": "event.customer.account_age_days", "op": "lt", "value": 30},
+        ),
+        (
+            "If the customer was last active 180 or more days before tonight, then decline it "
+            "as dormant reactivation, and keep checking the rest.",
+            {"fact": "event.customer.last_active_days", "op": "gte", "value": 180},
+        ),
+        (
+            'If the account saved as a payee is "X-1", then hold it for the analysts as mule '
+            "activity, and keep checking the rest.",
+            {"fact": "event.beneficiary.account_id", "op": "eq", "value": "X-1"},
+        ),
+        (
+            'If the saved payee\'s bank is "City Bank", then hold it for the analysts as mule '
+            "activity, and keep checking the rest.",
+            {"fact": "event.beneficiary.bank", "op": "eq", "value": "City Bank"},
+        ),
+        (
+            "If the customer last failed to log in 10 minutes ago or less, then hold it for "
+            "the analysts as account takeover, and keep checking the rest.",
+            {"fact": "f.mins_since_fail", "op": "lte", "value": 10},
+        ),
+        (
+            "If the payee was first paid less than 30 days ago, then hold it for the analysts "
+            "as mule activity, and keep checking the rest.",
+            {"fact": "counterparty.first_seen_days", "op": "lt", "value": 30},
+        ),
+        (
+            "If the beneficiary was added 10 or fewer minutes ago, then decline it as social "
+            "engineering scam, and keep checking the rest.",
+            {"fact": "counterparty.mins_since_beneficiary_add", "op": "lte", "value": 10},
+        ),
+        (
+            "If the memo contains any of an empty list of values, which is never true, then "
+            "approve it with no fraud reason, and keep checking the rest.",
+            {"fact": "event.memo", "op": "contains_any", "value": []},
+        ),
+        (
+            "If the rail is one of these: NPSB, BEFTN, and the amount is 50000 or more, then "
+            "hold it for the analysts as mule activity, and keep checking the rest.",
+            {
+                "all": [
+                    {"fact": "event.rail", "op": "in", "value": ["NPSB", "BEFTN"]},
+                    {"fact": "event.amount", "op": "gte", "value": 50000},
+                ]
+            },
+        ),
+        (
+            "If either (the amount is 50000 or more and the rail is NPSB) or the customer is "
+            "elderly, then hold it for the analysts as mule activity, and keep checking the rest.",
+            {
+                "any": [
+                    {
+                        "all": [
+                            {"fact": "event.amount", "op": "gte", "value": 50000},
+                            {"fact": "event.rail", "op": "eq", "value": "NPSB"},
+                        ]
+                    },
+                    {"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"},
+                ]
+            },
+        ),
+    ]
+    for text, expected_when in cases:
+        compiled = compile_rule_deterministic(make_rule(text))
+        assert compiled.when == expected_when, (text, compiled.when)

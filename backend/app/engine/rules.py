@@ -299,17 +299,32 @@ _NUMBER_WORDS: dict[str, int] = {
 
 _PROTECTED_OR_PHRASES: tuple[str, ...] = (
     "transfers, mfs cash-outs, card payments or bill payments",
+    "transfers, mfs cash-outs, card payments, or bill payments",
     "a transfer, mfs cash-out, card payment or bill payment",
+    "a transfer, mfs cash-out, card payment, or bill payment",
     "transfer, mfs cash-out, card payment or bill payment",
+    "transfer, mfs cash-out, card payment, or bill payment",
     "transfers, mfs cashouts, card payments or bill payments",
+    "transfers, mfs cashouts, card payments, or bill payments",
     "transfers or logins",
     "logins or transfers",
+    "transfer or login",
+    "login or transfer",
     "transfers or mfs cash-outs",
     "transfers or mfs cashouts",
+    "transfer or mfs cash-out",
+    "transfer or mfs cashout",
+    "mfs cash-outs or transfers",
+    "mfs cash-out or transfer",
+    "online or pos",
+    "pos or online",
+    "fraud or legit",
+    "legit or fraud",
     "missing or null",
     "null or missing",
     "or more",
     "or less",
+    "or fewer",
     "or older",
 )
 
@@ -365,7 +380,7 @@ def _parse_outcome_and_stop(text: str) -> tuple[str, str, str, bool, bool]:
     if stop is None:
         m_early_stop = re.search(
             r"(?:,?\s*(?:and\s+)?)?(?:(?:don't|do\s+not)\s+check\s+any\s+further\s+rules|"
-            r"keep\s+checking\s+the\s+rest)\s+(?=(?:when|if)\s+)",
+            r"keep\s+checking\s+the\s+rest)[,;\s]+(?=(?:when|if)\s+)",
             work,
             flags=re.IGNORECASE,
         )
@@ -445,6 +460,38 @@ def _parse_outcome_and_stop(text: str) -> tuple[str, str, str, bool, bool]:
     return cond_text, decision, reason, freeze, stop
 
 
+_VALUE_COLON_PREFIX_RE = re.compile(
+    r"(?:is\s+(?:any\s+)?one\s+of(?:\s+(?:these|the\s+following))?|"
+    r"is\s+none\s+of(?:\s+(?:these|the\s+following))?|"
+    r"contains\s+any\s+of(?:\s+these)?(?:\s*,?\s*ignoring\s+case)?)\s*$"
+)
+_CLAUSE_LOOKAHEAD_RE = re.compile(
+    r"\b(?:is|was|has|have|had|contains|equals|did|made|sent|failed|logged|"
+    r"swapped|changed|reset|added|came|paid|used|it's|it\s+is|this\s+is)\b|"
+    r"^(?:both|either|it\s+is|it's|not)\b"
+)
+
+
+def _strip_outer_parens(text: str) -> str:
+    s = _strip_outer_punct(text)
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        closes_at_end = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    closes_at_end = False
+                    break
+        if closes_at_end and depth == 0:
+            s = _strip_outer_punct(s[1:-1])
+        else:
+            break
+    return s
+
+
 def _split_top_level(text: str, sep_kind: str) -> list[str]:
     """Split text on top-level 'and', 'or', or ',' respecting parens and protected phrases."""
 
@@ -453,7 +500,8 @@ def _split_top_level(text: str, sep_kind: str) -> list[str]:
     paren_depth = 0
     both_depth = 0
     either_depth = 0
-    colon_mode = False
+    cond_colon_mode = False
+    value_colon_mode = False
     splits: list[tuple[int, int]] = []
 
     i = 0
@@ -471,14 +519,36 @@ def _split_top_level(text: str, sep_kind: str) -> list[str]:
             i += 1
             continue
 
-        # Once inside a colon list (e.g. "is one of: A, B"), stop splitting outer
-        if ch == ":" and not colon_mode:
-            colon_mode = True
+        # Condition-group colon (e.g. "all of these: A, B, and C") stays protected at outer level.
+        # Value-list colon (e.g. "is one of these: NPSB, BEFTN, and the amount is ...") exits
+        # once a semicolon or a new condition clause separator is reached.
+        if ch == ":" and not cond_colon_mode and not value_colon_mode:
+            if _VALUE_COLON_PREFIX_RE.search(lower[:i]):
+                value_colon_mode = True
+            else:
+                cond_colon_mode = True
             i += 1
             continue
-        if colon_mode:
+        if cond_colon_mode:
             i += 1
             continue
+        if value_colon_mode:
+            if ch == ";":
+                value_colon_mode = False
+                i += 1
+                continue
+            m_exit = re.match(r",\s+(?:(?:and|or)\s+)?|\s+(?:and|or)\s+", lower[i:])
+            if m_exit:
+                after = lower[i + m_exit.end() :]
+                next_chunk = after.split(",", 1)[0].split(";", 1)[0].strip()
+                if _CLAUSE_LOOKAHEAD_RE.search(next_chunk):
+                    value_colon_mode = False
+                else:
+                    i += m_exit.end()
+                    continue
+            else:
+                i += 1
+                continue
 
         # Track nested both...and / either...or
         # Track nested both...and / either...or (ignore "both of")
@@ -525,8 +595,8 @@ def _split_top_level(text: str, sep_kind: str) -> list[str]:
                     continue
 
         elif sep_kind == "or":
-            if re.match(r"\s+or\s+(?:more|less|older|null|missing)\b", lower[i:]):
-                m_skip = re.match(r"\s+or\s+(?:more|less|older|null|missing)\b", lower[i:])
+            if re.match(r"\s+or\s+(?:more|less|fewer|older|null|missing)\b", lower[i:]):
+                m_skip = re.match(r"\s+or\s+(?:more|less|fewer|older|null|missing)\b", lower[i:])
                 assert m_skip is not None
                 i += m_skip.end()
                 continue
@@ -707,7 +777,7 @@ def _split_list_items(body: str) -> list[str]:
 
 
 def _parse_condition_clause(text: str, quotes: list[str]) -> dict[str, Any]:
-    s = _strip_outer_punct(text)
+    s = _strip_outer_parens(text)
     lower = s.lower()
 
     # Explicit "all of these:" / "three things come together:" / "any one of these:"
@@ -764,9 +834,6 @@ def _parse_condition_clause(text: str, quotes: list[str]) -> dict[str, Any]:
     if lower.startswith("both "):
         inner = s[5:].strip()
         parts = _split_top_level(inner, "and")
-        if len(parts) < 2:
-            # Try splitting on "and" when both_depth is 0 for inner
-            parts = _split_top_level(inner, "and")
         if len(parts) >= 2:
             return {"all": [_parse_condition_clause(p, quotes) for p in parts]}
 
@@ -918,6 +985,23 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         return "account.balance"
     if "hour" in low and ("dhaka" in low or "clock" in low or "event happened" in low):
         return "txn.hour"
+    if (
+        ("home city" in low or "home geo" in low or "usual city" in low)
+        and "customer" in low
+        and not any(
+            w in low
+            for w in (
+                "whether",
+                "geo is",
+                "location is",
+                "city is",
+                "where this event",
+                "matches",
+                "same as",
+            )
+        )
+    ):
+        return "event.customer.home_geo"
     if ("geo" in low or "location" in low or "city" in low) and "home" in low:
         return "txn.geo_is_home"
     if ("percent" in low or "percentage" in low or "%" in low) and "monthly" in low:
@@ -951,26 +1035,39 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         return "event.amount"
     if "event type" in low or "type of event" in low:
         return "event.type"
-    if "account id" in low or "own account" in low:
+    if "account id" in low or "own account" in low or low in (
+        "the account",
+        "account",
+        "this account",
+        "the sender's account",
+        "the sender account",
+    ):
         return "event.account_id"
-    if "customer" in low:
+    if "customer" in low and win is None and "different" not in low and "distinct" not in low:
         if "segment" in low:
             return "event.customer.segment"
         if "age band" in low or "age_band" in low:
             return "event.customer.age_band"
-        if "account age" in low or "days since the account was opened" in low:
+        if "account age" in low or ("days since" in low and "account was opened" in low):
             return "event.customer.account_age_days"
-        if "last active" in low or "days since the customer was last active" in low:
+        if "last active" in low or ("days since" in low and "last active" in low):
             return "event.customer.last_active_days"
         if "average monthly" in low or "avg monthly" in low:
             return "event.customer.avg_monthly_out"
         if "home city" in low or "home geo" in low or "usual city" in low:
             return "event.customer.home_geo"
-        if "customer id" in low or low in ("the customer", "customer"):
+        if (
+            re.search(r"\bcustomer(?:'s)?\s+(?:id|identifier)\b", low)
+            or low in ("the customer", "customer")
+        ):
             return "event.customer.id"
     if "rail" in low and win is None and "number of" not in low:
         return "event.rail"
-    if "memo" in low and any(w in low for w in ("last", "latest", "previous", "earlier")):
+    if (
+        "memo" in low
+        and win is None
+        and any(w in low for w in ("last", "latest", "previous", "earlier"))
+    ):
         if "cash-out" in low or "cashout" in low or "outgoing" in low:
             return "f.last_out_memo"
         return "f.last_memo"
@@ -1001,33 +1098,12 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         return "event.source_country"
     if "salary" in low and ("who paid" in low or "source" in low):
         return "event.source"
-    if "payee" in low or "counterparty" in low:
-        if "bank" in low:
-            return "event.counterparty.bank"
-        if "name" in low:
-            return "event.counterparty.name"
-        if "first seen" in low or "first paid" in low:
-            return "event.counterparty.first_seen"
-        if "senders" in low or "different" in low or "payers" in low:
-            pass
-        elif win is None and "number of" not in low and (
-            re.search(
-                r"\b(?:payee|counterparty)(?:'s)?\s+(?:account(?:\s+id)?|id|identifier)\b", low
-            )
-            or low
-            in (
-                "the payee",
-                "payee",
-                "the counterparty",
-                "counterparty",
-                "the payee's account",
-                "the counterparty's account",
-            )
-        ):
-            return "event.counterparty.account_id"
-        else:
-            return f"unknown.{_slug(low)}"
-    if "beneficiary" in low:
+    if (
+        "beneficiary" in low
+        or "saved payee" in low
+        or "added payee" in low
+        or "saved as a payee" in low
+    ):
         if "bank" in low:
             return "event.beneficiary.bank"
         if "name" in low:
@@ -1047,14 +1123,47 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         ):
             return "event.beneficiary.account_id"
         return f"unknown.{_slug(low)}"
+    if (
+        ("payee" in low or "counterparty" in low)
+        and win is None
+        and "sum" not in low
+        and "total" not in low
+        and "number of" not in low
+        and "different" not in low
+        and "distinct" not in low
+        and "senders" not in low
+        and "payers" not in low
+    ):
+        if "bank" in low:
+            return "event.counterparty.bank"
+        if "name" in low:
+            return "event.counterparty.name"
+        if "first seen" in low or "first paid" in low:
+            return "event.counterparty.first_seen"
+        if re.search(
+            r"\b(?:payee|counterparty)(?:'s)?\s+(?:account(?:\s+id)?|id|identifier)\b", low
+        ) or low in (
+            "the payee",
+            "payee",
+            "the counterparty",
+            "counterparty",
+            "the payee's account",
+            "the counterparty's account",
+        ):
+            return "event.counterparty.account_id"
+        return f"unknown.{_slug(low)}"
     if "old device" in low or "device before" in low:
         return "event.old_device_id"
     if "new device" in low or "device after" in low:
         if "latest" in low or "last" in low or "device change" in low:
             return "f.new_device"
         return "event.new_device_id"
-    if "reset method" in low or "how the password was reset" in low:
-        if "last" in low or "latest" in low or "earlier" in low:
+    if (
+        "reset method" in low
+        or "how the password was reset" in low
+        or ("method" in low and ("password" in low or "reset" in low))
+    ):
+        if "last" in low or "latest" in low or "earlier" in low or "previous" in low:
             return "f.last_reset_method"
         return "event.method"
     if "agent" in low and ("different" not in low and "number of" not in low and win is None):
@@ -1067,7 +1176,11 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         ):
             return "event.agent_id"
         return f"unknown.{_slug(low)}"
-    if "card" in low and ("id" in low or "card used" in low) and win is None:
+    if (
+        "card" in low
+        and ("id" in low or "card used" in low or low in ("the card", "card"))
+        and win is None
+    ):
         return "event.card_id"
     if (
         "device" in low
@@ -1096,15 +1209,17 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
     if any(w in low for w in ("mins_since", "minutes since", "minutes ago", "latest", "last")):
         if "sim swap" in low or "sim was swapped" in low:
             return "f.mins_since_sim_swap"
-        if "device change" in low or "changed" in low and "device" in low:
+        if "device change" in low or ("changed" in low and "device" in low):
             return "f.mins_since_device_change"
         if "password reset" in low or "password was reset" in low or "reset" in low:
             return "f.mins_since_reset"
-        if "failed" in low and "login" in low:
+        if "failed" in low and ("login" in low or "log in" in low or "logged in" in low):
             return "f.mins_since_fail"
-        if "login" in low or "logged in" in low:
+        if "login" in low or "log in" in low or "logged in" in low:
             return "f.mins_since_login"
-        if "outgoing" in low:
+        if "outgoing" in low or (
+            "transfer" in low and "cash" in low and "card" in low and "bill" in low
+        ):
             return "f.mins_since_out"
 
     if win is not None:
@@ -1112,10 +1227,21 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         if "different" in low or "distinct" in low:
             if "agent" in low:
                 return "f.agents_90m" if win == 90 else f"unknown.agents_{win}m"
-            if "device" in low:
-                return "f.devices_60m" if win == 60 else f"unknown.devices_{win}m"
-            if "customer" in low or "people" in low:
+            if (
+                not ("payee" in low or "counterparty" in low)
+                and (
+                    re.search(
+                        r"\b(?:different|distinct)\s+(?:values\s+of\s+(?:event\.)?)?(?:customers?|people)\b",
+                        low,
+                    )
+                    or "people" in low
+                )
+            ):
                 return "f.dev_people_60m" if win == 60 else f"unknown.dev_people_{win}m"
+            if re.search(
+                r"\b(?:different|distinct)\s+(?:values\s+of\s+(?:event\.)?)?devices?\b", low
+            ):
+                return "f.devices_60m" if win == 60 else f"unknown.devices_{win}m"
             if ("account" in low or "sender" in low or "payer" in low) and (
                 "payee" in low or "counterparty" in low
             ):
@@ -1130,9 +1256,11 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         # Sums
         if "sum" in low or "total" in low:
             if (
-                ("never paid" in low or "new payee" in low or "first_seen" in low)
-                and "transfer" in low
-            ):
+                "never paid" in low
+                or "new payee" in low
+                or "first_seen" in low
+                or "first seen" in low
+            ) and "transfer" in low:
                 return "f.out_new_sum_90m" if win == 90 else f"unknown.out_new_sum_{win}m"
             if "transfer" in low and "login" in low:
                 return "f.cust_amt_60m" if win == 60 else f"unknown.cust_amt_{win}m"
@@ -1166,7 +1294,7 @@ def _resolve_feature_by_phrase(phrase: str) -> str | None:
         if "bill" in low:
             return "f.bills_20m" if win == 20 else f"unknown.bills_{win}m"
         if "card" in low:
-            if "100" in low or "at most 100" in low or "small" in low:
+            if re.search(r"\b100\b", low) or "at most 100" in low or "small" in low:
                 return "f.small_card_10m" if win == 10 else f"unknown.small_card_{win}m"
             card_map = {
                 5: "f.card_cnt_5m",
@@ -1310,10 +1438,22 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
     low = s.lower()
 
     # 1. Idiomatic event-type / transfer-to-new-payee phrases
-    if re.match(
-        r"^(?:it's|it\s+is|this\s+is)\s+a\s+transfer\s+to\s+a\s+payee\s+"
-        r"(?:they|this\s+customer|the\s+customer)\s+(?:have|has)\s+never\s+paid\s+before$",
-        low,
+    if (
+        re.match(
+            r"^(?:it's|it\s+is|this\s+is)\s+a\s+transfer\s+to\s+a\s+payee\s+"
+            r"(?:they|this\s+customer|the\s+customer)\s+(?:have|has)\s+never\s+paid\s+before$",
+            low,
+        )
+        or re.match(
+            r"^(?:this\s+customer|the\s+customer)\s+has\s+never\s+paid\s+"
+            r"(?:this|the)\s+payee\s+before$",
+            low,
+        )
+        or re.match(
+            r"^(?:it's|it\s+is|this\s+is)\s+a\s+transfer\s+to\s+a\s+(?:brand\s+)?new\s+payee$",
+            low,
+        )
+        or re.match(r"^(?:the\s+)?payee\s+is\s+(?:brand\s+)?new(?:\s+to\s+this\s+customer)?$", low)
     ):
         return {"fact": "counterparty.is_new", "op": "eq", "value": True}
 
@@ -1407,11 +1547,14 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
     if re.match(r"^(?:the\s+)?login\s+(?:succeeded|worked)$", low):
         return {"fact": "event.success", "op": "eq", "value": True}
     if re.match(
-        r"^(?:the\s+)?(?:geo|location)\s+is\s+(?:the\s+)?customer's\s+home\s+(?:city|geo)$", low
+        r"^(?:(?:the\s+)?(?:geo|location)|where\s+this\s+event\s+was\s+made)\s+is\s+"
+        r"(?:the\s+)?customer's\s+home\s+(?:city|geo)$",
+        low,
     ):
         return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
     if re.match(
-        r"^(?:the\s+)?(?:geo|location)\s+is\s+not\s+(?:the\s+)?customer's\s+home\s+(?:city|geo)$",
+        r"^(?:(?:the\s+)?(?:geo|location)|where\s+this\s+event\s+was\s+made)\s+is\s+not\s+"
+        r"(?:the\s+)?customer's\s+home\s+(?:city|geo)$",
         low,
     ):
         return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
@@ -1425,19 +1568,23 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
             band = "60+"
         return {"fact": "event.customer.age_band", "op": "eq", "value": band}
 
-    # 2. Idiomatic "mins_since_*" phrases
+    # 2. Idiomatic "mins_since_*" / "days ago" phrases
     m_ago = re.search(
-        r"(\d+)\s+minutes?\s+ago\s+or\s+(less|more)|"
+        r"(\d+)\s+minutes?\s+ago\s+or\s+(less|fewer|more)|"
+        r"(\d+)\s+or\s+(less|fewer|more)\s+minutes?\s+ago|"
         r"(at\s+least|at\s+most|no\s+more\s+than|more\s+than|less\s+than)\s+(\d+)\s+minutes?\s+ago",
         low,
     )
     if m_ago:
         if m_ago.group(1) is not None:
             val = int(m_ago.group(1))
-            op = "lte" if m_ago.group(2) == "less" else "gte"
+            op = "gte" if m_ago.group(2) == "more" else "lte"
+        elif m_ago.group(3) is not None:
+            val = int(m_ago.group(3))
+            op = "gte" if m_ago.group(4) == "more" else "lte"
         else:
-            phrase_op = m_ago.group(3)
-            val = int(m_ago.group(4))
+            phrase_op = m_ago.group(5)
+            val = int(m_ago.group(6))
             op = {
                 "at least": "gte",
                 "at most": "lte",
@@ -1445,9 +1592,44 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
                 "more than": "gt",
                 "less than": "lt",
             }[phrase_op]
-        fact_kw = _resolve_feature_by_phrase(low[: m_ago.start()] + " minutes ago")
+        phrase_stub = low[: m_ago.start()]
+        if "beneficiary" in phrase_stub:
+            return {"fact": "counterparty.mins_since_beneficiary_add", "op": op, "value": val}
+        fact_kw = _resolve_feature_by_phrase(phrase_stub + " minutes ago")
         if fact_kw is not None:
             return {"fact": fact_kw, "op": op, "value": val}
+
+    m_days_ago = re.search(
+        r"(\d+)\s+days?\s+(?:ago|before\s+tonight)\s+or\s+(less|fewer|more)|"
+        r"(\d+)\s+or\s+(less|fewer|more)\s+days?\s+(?:ago|before\s+tonight)|"
+        r"(at\s+least|at\s+most|no\s+more\s+than|more\s+than|less\s+than)\s+(\d+)\s+days?\s+"
+        r"(?:ago|before\s+tonight)",
+        low,
+    )
+    if m_days_ago:
+        if m_days_ago.group(1) is not None:
+            val = int(m_days_ago.group(1))
+            op = "gte" if m_days_ago.group(2) == "more" else "lte"
+        elif m_days_ago.group(3) is not None:
+            val = int(m_days_ago.group(3))
+            op = "gte" if m_days_ago.group(4) == "more" else "lte"
+        else:
+            phrase_op = m_days_ago.group(5)
+            val = int(m_days_ago.group(6))
+            op = {
+                "at least": "gte",
+                "at most": "lte",
+                "no more than": "lte",
+                "more than": "gt",
+                "less than": "lt",
+            }[phrase_op]
+        stub = low[: m_days_ago.start()].strip()
+        if "first paid" in stub:
+            return {"fact": "counterparty.first_seen_days", "op": op, "value": val}
+        if "account was opened" in stub or "account opened" in stub:
+            return {"fact": "event.customer.account_age_days", "op": op, "value": val}
+        if "last active" in stub:
+            return {"fact": "event.customer.last_active_days", "op": op, "value": val}
 
     # 3. Idiomatic inline count phrases:
     #    "failed to log in 2 or more times in the 45 minutes before..."
@@ -1486,7 +1668,8 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
             return {"fact": fact_kw, "op": "is_missing", "value": None}
 
     m_contains = re.match(
-        r"^(.+?)\s+contains\s+any\s+of(?:\s+these)?(?:\s*,?\s*ignoring\s+case)?\s*:\s*(.+)$",
+        r"^(.+?)\s+contains\s+any\s+of(?:\s+these)?(?:\s*,?\s*ignoring\s+case)?\s*"
+        r"(?::\s*|\s+(?=an\s+empty\s+list\b))(.+)$",
         s,
         flags=re.IGNORECASE,
     )
@@ -1543,8 +1726,8 @@ def _parse_leaf(clause: str, quotes: list[str]) -> dict[str, Any]:
         (r"\s+(?:is\s+equal\s+to|equals)\s+", "eq"),
         (r"\s+(?:is\s+)?at\s+least\s+", "gte"),
         (r"\s+(?:is\s+)?(?:no\s+more\s+than|at\s+most)\s+", "lte"),
-        (r"\s+(?:is\s+)?(?:more\s+than|greater\s+than)\s+", "gt"),
-        (r"\s+(?:is\s+)?less\s+than\s+", "lt"),
+        (r"\s+(?:is\s+)?(?:strictly\s+)?(?:more\s+than|greater\s+than)\s+", "gt"),
+        (r"\s+(?:is\s+)?(?:strictly\s+)?less\s+than\s+", "lt"),
         (r"\s+(?:is|was)\s+", "eq"),
     )
     for op_pat, op_name in binary_patterns:

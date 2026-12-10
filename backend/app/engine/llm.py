@@ -8,7 +8,7 @@ from typing import Any
 import httpx2
 
 from app.core.settings import Settings
-from app.engine.features import ALL_KNOWN_KEYWORDS, BUILTIN_FACT_KEYWORDS, FEATURE_SPECS
+from app.engine.features import ALL_KNOWN_KEYWORDS
 from app.engine.rules import (
     CompilationError,
     CompiledRule,
@@ -28,8 +28,54 @@ _COMPACT_KEYWORD_TABLE: str = "\n".join(
     [
         "Event fields: "
         + ", ".join(sorted(k for k in ALL_KNOWN_KEYWORDS if k.startswith("event."))),
-        "Built-in facts: " + ", ".join(sorted(BUILTIN_FACT_KEYWORDS)),
-        "Features: " + ", ".join(sorted(FEATURE_SPECS.keys())),
+        "Built-in facts (money-out unless noted):",
+        "- account.balance: available balance of account_id before this event (int)",
+        "- txn.hour: Dhaka clock hour 0..23 (int)",
+        "- txn.geo_is_home: geo == customer.home_geo when geo present (bool)",
+        "- txn.amount_pct_of_monthly_avg: floor(amount*100/max(1,avg_monthly_out)) (int)",
+        "- counterparty.is_new: TRANSFER only, first_seen is null (bool)",
+        "- counterparty.first_seen_days: TRANSFER only, Dhaka days since first_seen (int)",
+        "- counterparty.confirmed_fraud: TRANSFER only, payee marked FRAUD by analyst (bool)",
+        "- counterparty.mins_since_beneficiary_add: TRANSFER only, mins since BENEFICIARY_ADD "
+        "for same customer+payee (int)",
+        "Features (windows inclusive [t-W, t]; 'inc' means current event also counts):",
+        "- f.agents_90m: distinct agent_id on MFS_CASHOUT of same account_id in 90m (inc)",
+        "- f.bills_20m: count BILL_PAY of same account_id in 20m",
+        "- f.card_30m, f.card_cnt_5m, f.card_count_10m, f.card_txn_15m: "
+        "count CARD_TXN of same card_id in 30/5/10/15m",
+        "- f.card_max_120m: max CARD_TXN amount of same card_id in 120m (inc); "
+        "f.card_max_30m: 30m (not inc)",
+        "- f.cash_count_60m: count MFS_CASHOUT of same customer.id in 60m; "
+        "f.cashouts_10m: same account_id in 10m",
+        "- f.cash_max_45m: max MFS_CASHOUT amount of same account_id in 45m",
+        "- f.cp_senders_30m: distinct account_id on TRANSFER to same "
+        "counterparty.account_id in 30m (inc)",
+        "- f.senders_15m: 15m (inc); f.senders_to_cp_60m: 60m (inc); "
+        "f.payers_60m: 60m (not inc)",
+        "- f.cust_amt_60m: sum amount on TRANSFER/LOGIN of same customer.id in 60m",
+        "- f.dev_big_60m: count TRANSFER/MFS_CASHOUT of same device_id with "
+        "amount>=10000 in 60m",
+        "- f.dev_fail_30m: count failed LOGIN of same device_id in 30m",
+        "- f.dev_people_60m: distinct customer.id on LOGIN/TRANSFER of same device_id in 60m",
+        "- f.devices_60m: distinct device_id on LOGIN of same customer.id in 60m",
+        "- f.failed_25m, f.failed_logins_{20,30,45,60}m: "
+        "count failed LOGIN of same customer.id in 25/20/30/45/60m",
+        "- f.last_memo: latest TRANSFER memo of same account_id; "
+        "f.last_out_memo: latest TRANSFER/MFS_CASHOUT memo",
+        "- f.last_reset_method: latest PASSWORD_RESET method of same customer.id",
+        "- f.new_device: latest DEVICE_CHANGE new_device_id of same customer.id",
+        "- f.mins_since_device_change, f.mins_since_fail, f.mins_since_login, "
+        "f.mins_since_reset, f.mins_since_sim_swap: whole mins for same customer.id",
+        "- f.mins_since_out: whole mins since latest outgoing "
+        "(TRANSFER,MFS_CASHOUT,CARD_TXN,BILL_PAY) of same account_id",
+        "- f.out_cnt_60m, f.out_count_{10,15,20,25,30}m: "
+        "count outgoing of same account_id in 60/10/15/20/25/30m",
+        "- f.out_new_sum_90m: sum TRANSFER amount of same account_id where "
+        "counterparty.first_seen is null in 90m",
+        "- f.out_sum_30m_inc: sum outgoing amount of same account_id in 30m (inc); "
+        "f.out_sum_{15,30,60,90}m: not inc",
+        "- f.small_card_10m: count CARD_TXN of same card_id with amount<=100 in 10m",
+        "- f.tr_max_60m: max TRANSFER amount of same account_id in 60m",
         "Operators: eq, neq, gt, gte, lt, lte, in, not_in, contains_any, is_missing",
         "Decisions: APPROVE, HOLD, DECLINE",
         "Reasons: ACCOUNT_TAKEOVER, MULE_ACTIVITY, SOCIAL_ENGINEERING_SCAM, "

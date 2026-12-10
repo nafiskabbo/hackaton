@@ -7,7 +7,7 @@ from functools import lru_cache
 
 def _parse_models(models_raw: str, single_raw: str) -> tuple[str, ...]:
     if models_raw.strip():
-        items = tuple(m.strip() for m in models_raw.split(",") if m.strip())
+        items = tuple(dict.fromkeys(m.strip() for m in models_raw.split(",") if m.strip()))
         if items:
             return items
     single = single_raw.strip()
@@ -16,7 +16,7 @@ def _parse_models(models_raw: str, single_raw: str) -> tuple[str, ...]:
 
 def _parse_api_keys(keys_raw: str, single_raw: str) -> tuple[str, ...]:
     if keys_raw.strip():
-        items = tuple(k.strip() for k in keys_raw.split(",") if k.strip())
+        items = tuple(dict.fromkeys(k.strip() for k in keys_raw.split(",") if k.strip()))
         if items:
             return items
     single = single_raw.strip()
