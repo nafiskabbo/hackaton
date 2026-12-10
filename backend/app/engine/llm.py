@@ -22,7 +22,7 @@ logger = logging.getLogger("nightwatch.compiler")
 _MAX_CACHE_ENTRIES = 2048
 _RATE_LIMIT_COOLDOWN_SECONDS = 60.0
 _RULESET_CACHE: dict[str, list[CompiledRule] | None] = {}
-_RATE_LIMITS: dict[tuple[str, str], float] = {}
+_RATE_LIMITS: dict[tuple[str, str, str], float] = {}
 
 _COMPACT_KEYWORD_TABLE: str = "\n".join(
     [
@@ -149,13 +149,25 @@ def _check_no_invented_keywords(cond: dict[str, Any]) -> None:
     raise CompilationError(f"Invented or unknown-prefix keyword: {fact}")
 
 
+def _strip_json_fences(raw_content: str) -> str:
+    text = raw_content.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
 def validate_llm_ruleset_response(
     raw_content: str, ruleset: dict[str, Any]
 ) -> list[CompiledRule]:
     """Parse and strictly validate LLM JSON output against the input ruleset."""
 
     try:
-        parsed = json.loads(raw_content)
+        parsed = json.loads(_strip_json_fences(raw_content))
     except json.JSONDecodeError as exc:
         raise CompilationError("LLM returned invalid JSON") from exc
 
@@ -204,12 +216,31 @@ def _retry_after_seconds(resp: httpx2.Response) -> float:
     return _RATE_LIMIT_COOLDOWN_SECONDS
 
 
+def _build_provider_targets(settings: Settings) -> list[tuple[str, str, str, int, str]]:
+    """Build ordered (provider, base_url, model, key_idx, api_key) fallback targets."""
+
+    targets: list[tuple[str, str, str, int, str]] = []
+    if settings.llm_base_url and settings.llm_models:
+        api_keys = settings.resolved_llm_api_keys or ("",)
+        for model_name in settings.llm_models:
+            for key_idx, api_key in enumerate(api_keys, start=1):
+                targets.append(("google", settings.llm_base_url, model_name, key_idx, api_key))
+
+    if settings.openrouter_base_url and settings.openrouter_models and settings.openrouter_api_keys:
+        for model_name in settings.openrouter_models:
+            for key_idx, api_key in enumerate(settings.openrouter_api_keys, start=1):
+                targets.append(
+                    ("openrouter", settings.openrouter_base_url, model_name, key_idx, api_key)
+                )
+    return targets
+
+
 async def compile_ruleset_with_fallback(
     ruleset: dict[str, Any],
     settings: Settings,
     cache: dict[str, list[CompiledRule] | None] | None = None,
     transport: httpx2.AsyncBaseTransport | None = None,
-    rate_limit_state: dict[tuple[str, str], float] | None = None,
+    rate_limit_state: dict[Any, float] | None = None,
 ) -> list[CompiledRule] | None:
     """Compile a ruleset using deterministic parser first, then ordered LLM fallback."""
 
@@ -233,7 +264,8 @@ async def compile_ruleset_with_fallback(
         _cache_put(active_cache, key, det)
         return det
 
-    if not settings.llm_base_url or not settings.llm_models:
+    all_targets = _build_provider_targets(settings)
+    if not all_targets:
         logger.warning(
             "ruleset_compile_failed version=%s compiler=none reason=llm_unconfigured",
             ruleset.get("version"),
@@ -241,15 +273,13 @@ async def compile_ruleset_with_fallback(
         _cache_put(active_cache, key, None)
         return None
 
-    api_keys = settings.resolved_llm_api_keys or ("",)
     now = time.monotonic()
-    active_pairs = [
-        (model_name, key_idx, api_key)
-        for model_name in settings.llm_models
-        for key_idx, api_key in enumerate(api_keys, start=1)
-        if active_rate_limits.get((model_name, api_key), 0.0) <= now
+    active_targets = [
+        t
+        for t in all_targets
+        if active_rate_limits.get((t[1], t[2], t[4]), 0.0) <= now
     ]
-    if not active_pairs:
+    if not active_targets:
         logger.warning(
             "ruleset_compile_failed version=%s compiler=llm reason=rate_limited_cooldown",
             ruleset.get("version"),
@@ -270,40 +300,42 @@ async def compile_ruleset_with_fallback(
         ],
     }
     user_json = json.dumps(user_payload, ensure_ascii=False)
-    url = f"{settings.llm_base_url}/chat/completions"
 
     deadline = t0 + settings.llm_timeout_seconds
-    total_pairs = len(active_pairs)
+    total_targets = len(active_targets)
     saw_transient_failure = False
 
     async with httpx2.AsyncClient(transport=transport) as client:
-        for idx, (model_name, key_idx, api_key) in enumerate(active_pairs):
+        for idx, (provider, base_url, model_name, key_idx, api_key) in enumerate(active_targets):
+            url = f"{base_url}/chat/completions"
             headers = {"Content-Type": "application/json"}
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
 
+            use_response_format = True
             for attempt in range(2):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.05:
                     saw_transient_failure = True
                     break
-                # Reserve part of the budget if another fallback pair remains after this one.
-                if idx < total_pairs - 1:
+                # Reserve part of the budget if another fallback target remains after this one.
+                if idx < total_targets - 1:
                     attempt_timeout = min(
-                        remaining, max(0.5, settings.llm_timeout_seconds * 0.6)
+                        remaining, max(0.5, settings.llm_timeout_seconds * 0.5)
                     )
                 else:
                     attempt_timeout = remaining
 
-                body = {
+                body: dict[str, Any] = {
                     "model": model_name,
                     "temperature": 0,
-                    "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": _SYSTEM_PROMPT},
                         {"role": "user", "content": user_json},
                     ],
                 }
+                if use_response_format:
+                    body["response_format"] = {"type": "json_object"}
                 attempt_t0 = time.monotonic()
                 try:
                     resp = await client.post(
@@ -335,13 +367,14 @@ async def compile_ruleset_with_fallback(
                     if is_transient:
                         saw_transient_failure = True
                     if is_429 and isinstance(exc, httpx2.HTTPStatusError):
-                        active_rate_limits[(model_name, api_key)] = (
+                        active_rate_limits[(base_url, model_name, api_key)] = (
                             time.monotonic() + _retry_after_seconds(exc.response)
                         )
                     logger.warning(
-                        "ruleset_compile_attempt_failed version=%s model=%s key=%d attempt=%d "
-                        "status=%s latency_ms=%.2f err=%s",
+                        "ruleset_compile_attempt_failed version=%s provider=%s model=%s key=%d "
+                        "attempt=%d status=%s latency_ms=%.2f err=%s",
                         ruleset.get("version"),
+                        provider,
                         model_name,
                         key_idx,
                         attempt + 1,
@@ -349,16 +382,26 @@ async def compile_ruleset_with_fallback(
                         attempt_ms,
                         type(exc).__name__,
                     )
-                    # Never retry on rate limit (429): fall back immediately to next key/model.
+                    # If provider rejects response_format with 400, retry once without it.
+                    if (
+                        status_code == 400
+                        and use_response_format
+                        and attempt == 0
+                        and (deadline - time.monotonic()) > 0.2
+                    ):
+                        use_response_format = False
+                        continue
+                    # Never retry on rate limit (429): fall back immediately to next target.
                     if is_5xx and attempt == 0 and (deadline - time.monotonic()) > 0.2:
                         continue
                     break
 
                 total_ms = round((time.monotonic() - t0) * 1000, 2)
                 logger.info(
-                    "ruleset_compiled version=%s compiler=llm model=%s key=%d "
+                    "ruleset_compiled version=%s compiler=llm provider=%s model=%s key=%d "
                     "latency_ms=%.2f rules=%d",
                     ruleset.get("version"),
+                    provider,
                     model_name,
                     key_idx,
                     total_ms,

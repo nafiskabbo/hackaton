@@ -36,6 +36,9 @@ class Settings:
     llm_models: tuple[str, ...]
     llm_timeout_seconds: float
     llm_api_keys: tuple[str, ...] = ()
+    openrouter_base_url: str = ""
+    openrouter_api_keys: tuple[str, ...] = ()
+    openrouter_models: tuple[str, ...] = ()
 
     @property
     def llm_model(self) -> str:
@@ -63,6 +66,17 @@ class Settings:
             os.getenv("NIGHTWATCH_LLM_API_KEYS", ""),
             os.getenv("NIGHTWATCH_LLM_API_KEY", ""),
         )
+        or_keys = _parse_api_keys(
+            os.getenv("NIGHTWATCH_OPENROUTER_API_KEYS", ""),
+            os.getenv("NIGHTWATCH_OPENROUTER_API_KEY", ""),
+        )
+        or_models = _parse_models(
+            os.getenv("NIGHTWATCH_OPENROUTER_MODELS", ""),
+            os.getenv("NIGHTWATCH_OPENROUTER_MODEL", ""),
+        )
+        or_base_url = os.getenv("NIGHTWATCH_OPENROUTER_BASE_URL", "").rstrip("/")
+        if not or_base_url and or_keys:
+            or_base_url = "https://openrouter.ai/api/v1"
 
         return cls(
             service_name=os.getenv("NIGHTWATCH_SERVICE_NAME", "night-watch"),
@@ -74,6 +88,9 @@ class Settings:
             llm_models=models,
             llm_timeout_seconds=timeout_s,
             llm_api_keys=api_keys,
+            openrouter_base_url=or_base_url,
+            openrouter_api_keys=or_keys,
+            openrouter_models=or_models,
         )
 
 

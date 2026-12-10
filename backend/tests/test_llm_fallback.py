@@ -669,3 +669,118 @@ def test_duplicate_and_mismatch_session_start_or_rules_update_skip_llm() -> None
     assert r1_mismatch.status_code == 409
     assert r1_mismatch.json() == {"error": "PAYLOAD_MISMATCH"}
     assert calls == 2
+
+
+def test_google_rate_limit_falls_back_to_openrouter_models(monkeypatch: Any) -> None:
+    calls: list[tuple[str, str, str, bool]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode())
+        model = body["model"]
+        auth = request.headers.get("authorization", "")
+        has_rf = "response_format" in body
+        url = str(request.url)
+        calls.append((url, model, auth, has_rf))
+
+        if "generativelanguage.googleapis.com" in url:
+            return httpx2.Response(429, json={"error": {"message": "google quota"}})
+        if model == "meta/muse-ember-1.1:free":
+            return httpx2.Response(429, json={"error": {"message": "or rate limit"}})
+        if model == "google/gemma-4-31b-it:free" and has_rf:
+            return httpx2.Response(400, json={"error": {"message": "response_format unsupported"}})
+
+        content = (
+            "```json\n"
+            + json.dumps(
+                {
+                    "rules": [
+                        {
+                            "id": "R-OR",
+                            "when": {"fact": "event.amount", "op": "gte", "value": 4500},
+                            "then": {
+                                "decision": "HOLD",
+                                "reason": "MULE_ACTIVITY",
+                                "freeze": False,
+                            },
+                            "stop": True,
+                        }
+                    ]
+                }
+            )
+            + "\n```"
+        )
+        return httpx2.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setenv("NIGHTWATCH_LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai")
+    monkeypatch.setenv("NIGHTWATCH_LLM_API_KEYS", "g-key-1,g-key-2")
+    monkeypatch.setenv("NIGHTWATCH_LLM_MODELS", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("NIGHTWATCH_OPENROUTER_API_KEY", "or-key-1")
+    monkeypatch.setenv(
+        "NIGHTWATCH_OPENROUTER_MODELS",
+        "meta/muse-ember-1.1:free,google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free",
+    )
+    settings = Settings.from_env()
+    assert settings.openrouter_base_url == "https://openrouter.ai/api/v1"
+    assert settings.openrouter_api_keys == ("or-key-1",)
+    assert settings.openrouter_models == (
+        "meta/muse-ember-1.1:free",
+        "google/gemma-4-31b-it:free",
+        "google/gemma-4-26b-a4b-it:free",
+    )
+
+    app = create_app(settings)
+    app.state.llm_transport = httpx2.MockTransport(handler)
+    client = TestClient(app)
+
+    r1 = client.post(
+        "/decide",
+        json=_make_start(
+            [
+                {
+                    "id": "R-OR",
+                    "priority": 10,
+                    "enabled": True,
+                    "text": "Unparseable wording needing openrouter fallback at 4500.",
+                }
+            ],
+            session_id="S-OR-1",
+        ),
+    )
+    assert r1.status_code == 200
+    assert calls == [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "gemini-3.5-flash-lite",
+            "Bearer g-key-1",
+            True,
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "gemini-3.5-flash-lite",
+            "Bearer g-key-2",
+            True,
+        ),
+        (
+            "https://openrouter.ai/api/v1/chat/completions",
+            "meta/muse-ember-1.1:free",
+            "Bearer or-key-1",
+            True,
+        ),
+        (
+            "https://openrouter.ai/api/v1/chat/completions",
+            "google/gemma-4-31b-it:free",
+            "Bearer or-key-1",
+            True,
+        ),
+        (
+            "https://openrouter.ai/api/v1/chat/completions",
+            "google/gemma-4-31b-it:free",
+            "Bearer or-key-1",
+            False,
+        ),
+    ]
+
+    r2 = client.post("/decide", json=_make_transfer(seq=2, amount=5000, session_id="S-OR-1"))
+    assert r2.status_code == 200
+    assert r2.json()["decision"] == "HOLD"
+    assert r2.json()["matched_rules"] == ["R-OR"]
